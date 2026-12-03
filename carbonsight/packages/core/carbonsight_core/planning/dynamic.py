@@ -308,7 +308,7 @@ def _run_ondemand_to_completion(
     constraints: PlanConstraints,
     chosen: SchedulerCandidate,
     region_input: RegionPlanInput,
-    job: JobSpec,
+    forecast_carbon: Callable[[RegionPlanInput, datetime, datetime], float],
     events: list[DynamicPlanEvent],
     *,
     event_type: DynamicEventType = DynamicEventType.SAFETY_NET,
@@ -328,8 +328,7 @@ def _run_ondemand_to_completion(
         )
         cold_end = now + timedelta(hours=cold_hours)
         cost_delta += chosen.cost_rate_usd_per_hr * cold_hours
-        _, moer = estimate_window_carbon_kg(job, region_input.forecast_points, now, cold_end)
-        carbon_delta += carbon_rate_kg_per_hr(job, moer) * cold_hours
+        carbon_delta += forecast_carbon(region_input, now, cold_end)
         now = cold_end
         events.append(
             DynamicPlanEvent(
@@ -351,7 +350,7 @@ def _run_ondemand_to_completion(
     completed = run_hours >= remaining
     run_end = now + timedelta(hours=run_hours)
     run_cost = chosen.cost_rate_usd_per_hr * run_hours
-    run_carbon, _ = estimate_window_carbon_kg(job, region_input.forecast_points, now, run_end)
+    run_carbon = forecast_carbon(region_input, now, run_end)
     progress += run_hours
     now = run_end
     if completed:
@@ -415,6 +414,7 @@ class DynamicJob:
     ) -> None:
         job.require_duration_estimate()
         self.completed = False
+        self.forecast_coverage_complete = True
         self.simulate_preemption = simulate_preemption
         # Spot Advisor band index per region (relative weights only). None = no advisor data:
         # the legacy flat assumed prior is used.
@@ -561,9 +561,7 @@ class DynamicJob:
 
         run_end = state.now_utc + timedelta(hours=run_hours)
         run_cost = candidate.cost_rate_usd_per_hr * run_hours
-        run_carbon, _ = estimate_window_carbon_kg(
-            job, region_input.forecast_points, state.now_utc, run_end,
-        )
+        run_carbon = self._forecast_carbon(region_input, state.now_utc, run_end)
         state = JobRuntimeState(
             region=state.region,
             mode=state.mode,
@@ -615,7 +613,7 @@ class DynamicJob:
             self.initial_launch = chosen
         region_input = self.region_map[chosen.region]
         return _run_ondemand_to_completion(
-            state, self.constraints, chosen, region_input, self.job, self.events,
+            state, self.constraints, chosen, region_input, self._forecast_carbon, self.events,
         )
 
     def wait_tick(
@@ -667,9 +665,7 @@ class DynamicJob:
         region_input = self.region_map[chosen.region]
         launch_cost = chosen.migration_usd + chosen.cost_rate_usd_per_hr * constraints.cold_start_hours
         cold_end = state.now_utc + timedelta(hours=constraints.cold_start_hours)
-        cold_carbon, _ = estimate_window_carbon_kg(
-            self.job, region_input.forecast_points, state.now_utc, cold_end,
-        )
+        cold_carbon = self._forecast_carbon(region_input, state.now_utc, cold_end)
         self.events.append(
             DynamicPlanEvent(
                 time_utc=cold_end,
@@ -698,6 +694,21 @@ class DynamicJob:
             cumulative_carbon_kg=state.cumulative_carbon_kg + cold_carbon,
             total_work_hours=state.total_work_hours,
         )
+
+    def _forecast_carbon(self, region: RegionPlanInput, start: datetime, end: datetime) -> float:
+        if end <= start:
+            return 0.0
+        if region.forecast_period_seconds is not None and self.forecast_coverage_complete:
+            try:
+                carbon, _ = estimate_window_carbon_kg(
+                    self.job, region.forecast_points, start, end, period_seconds=region.forecast_period_seconds,
+                )
+                return carbon
+            except (ValueError, OverflowError):
+                pass
+        self.forecast_coverage_complete = False
+        carbon, _ = estimate_window_carbon_kg(self.job, region.forecast_points, start, end)
+        return carbon
 
     def finalize(self, state: JobRuntimeState) -> DynamicPlanResult:
         """After-loop processing: missed-deadline event, carbon-budget check, result.
@@ -735,6 +746,7 @@ class DynamicJob:
             final_state=state,
             total_cost_usd=state.cumulative_cost_usd,
             total_carbon_kg=state.cumulative_carbon_kg,
+            forecast_coverage_complete=self.forecast_coverage_complete,
         )
 
 

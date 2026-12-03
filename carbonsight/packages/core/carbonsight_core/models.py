@@ -67,6 +67,7 @@ class EstimateResult(BaseModel):
     expected_co2_kg_p90: float = Field(
         0.0, description="P90 IT operational CO2 estimate; facility overhead excluded",
     )
+    carbon_available: bool = False
     mapping_confidence: float = Field(..., ge=0, le=1)
     notes: list[str] = Field(default_factory=list)
 

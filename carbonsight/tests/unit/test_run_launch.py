@@ -1,13 +1,8 @@
-"""Characterization tests for ``run_launch`` (CLI wiring in commands/run.py).
+"""Exercise the launch workflow with fake providers and a temporary run ledger."""
 
-These pin the current behavior of ``run_launch`` before its signature and
-phase-split refactor: exit codes, dry-run/no-exec returns, the ledger write
-that happens *before* those returns, and the static launch path. All external
-services (registry, WattTime, ranking, ledger, SkyPilot) are faked.
-"""
-
-from dataclasses import dataclass
-from datetime import timedelta
+import json
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +11,13 @@ import typer
 import yaml
 from carbonsight_cli.commands import job_setup
 from carbonsight_cli.commands import run as run_mod
+from carbonsight_cli.main import app
+from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult
+from carbonsight_core.region_ranking import IMMEDIATE_BASELINE_POLICY
+from carbonsight_core.tracking import RunLedger
+from httpx import ReadTimeout
+from typer.testing import CliRunner
 
 JOB_YAML = {
     "name": "char-job",
@@ -33,14 +34,12 @@ class FakeConfig:
     live_aws_pricing: bool = False
 
 
-class FakeLedger:
-    records: list = []
-
-    def __init__(self, db_path):
-        self.db_path = db_path
-
-    def record(self, rec) -> None:
-        FakeLedger.records.append(rec)
+def _runs(yaml_path: Path):
+    path = yaml_path.parent / "runs.db"
+    if not path.exists():
+        return []
+    with RunLedger(path) as ledger:
+        return ledger.all()
 
 
 def _estimate() -> EstimateResult:
@@ -52,24 +51,38 @@ def _estimate() -> EstimateResult:
         expected_co2_kg_mean=1.0,
         expected_co2_kg_p10=0.8,
         expected_co2_kg_p90=1.2,
+        carbon_available=True,
         mapping_confidence=1.0,
     )
 
 
 @pytest.fixture
 def harness(tmp_path: Path, monkeypatch):
-    """Fake every external seam of run_launch; return (yaml_path, calls dict)."""
-    FakeLedger.records = []
     calls: dict = {"launches": []}
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+
+    class LaunchDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(run_mod, "datetime", LaunchDatetime)
 
     yaml_path = tmp_path / "job.yaml"
     yaml_path.write_text(yaml.dump(JOB_YAML, sort_keys=False))
     registry_path = tmp_path / "registry.json"
     registry_path.write_text("{}")
 
-    class FakeRegistry:
+    class FakeRegistry(Registry):
         def load_json(self, path) -> None:
             calls["registry_path"] = path
+            self._regions = {
+                ("aws", code): CloudRegionEntry(
+                    provider="aws", region_code=code, display_name=code,
+                    wt_regions=[(grid, 1.0)] if grid else [],
+                )
+                for code, grid in (("eu-north-1", "SE"), ("us-east-1", None), ("us-west-2", "PACW"))
+            }
 
     class FakeEstimator:
         def __init__(self, watt_time):
@@ -79,8 +92,10 @@ def harness(tmp_path: Path, monkeypatch):
             return run_mod.ObservedTotals(duration_hours=1, co2_kg=0.9, cost_usd=9.0)
 
     def fake_launch(patched, **kwargs):
+        nonlocal now
         calls["launches"].append((patched, kwargs))
-        calls["task_start"] = run_mod.datetime.now(run_mod.UTC)
+        calls["task_start"] = now
+        now += timedelta(hours=1)
         return 0
 
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
@@ -91,23 +106,34 @@ def harness(tmp_path: Path, monkeypatch):
         job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig())
     )
     monkeypatch.setattr(job_setup, "configure_pricing", lambda *a, **k: None)
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: object())
-    monkeypatch.setattr(
-        run_mod.AwsRegionRankingService,
-        "collect_estimates",
-        lambda self, job, **kwargs: [_estimate()],
-    )
-    monkeypatch.setattr(run_mod, "RunLedger", FakeLedger)
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=lambda *a, **k: {}))
+    def collect(self, job, **kwargs):
+        rows = _runs(yaml_path)
+        if rows:
+            [run] = rows
+            assert run.status == "planning"
+            assert run.baseline_policy == IMMEDIATE_BASELINE_POLICY
+            assert run.cloud_region is None
+            calls["decision"] = run
+        return [] if kwargs.get("region_pin") not in (None, "eu-north-1") else [_estimate()]
+
+    calls["collect_estimates"] = run_mod.AwsRegionRankingService.collect_estimates
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", collect)
     monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", fake_launch)
     monkeypatch.setattr(run_mod, "JobCarbonEstimator", FakeEstimator)
     monkeypatch.setattr(run_mod, "_require_sky_cli", lambda: None)
     monkeypatch.setattr(run_mod, "_require_sky_observations", lambda **kw: None)
-    def job(*args):
-        start = calls.get("task_start")
-        return run_mod.SkyJobObservation(run_mod.SkyStatus.SUCCEEDED, start, run_mod.datetime.now(run_mod.UTC))
+    def sky(cmd, **kwargs):
+        if cmd[1] in {"status", "down"}:
+            return SimpleNamespace(returncode=0, stdout="[]")
+        assert cmd[:4] == ["sky", "queue", "--output", "json"]
+        start = calls["task_start"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps({cmd[-1]: [{
+            "job_id": 1, "status": "SUCCEEDED", "submitted_at": start.timestamp(), "start_at": start.timestamp(),
+            "end_at": (start + timedelta(hours=1)).timestamp(),
+        }]}))
 
-    monkeypatch.setattr(run_mod.SkyRunner, "job", job)
-    monkeypatch.setattr(run_mod.SkyRunner, "aws_region", lambda *a: None)
+    monkeypatch.setattr(run_mod.subprocess, "run", sky)
     return yaml_path, calls
 
 
@@ -121,15 +147,13 @@ def _run(yaml_path: Path, **overrides):
     return run_mod.run_launch(yaml_path, run_mod.LaunchOptions(**kwargs))
 
 
-def test_dry_run_prints_patched_yaml_and_still_records_run(harness, capsys) -> None:
+def test_dry_run_prints_patched_yaml_without_a_run(harness, capsys) -> None:
     yaml_path, calls = harness
     _run(yaml_path, dry_run=True)
     out = capsys.readouterr().out
     assert "Patched YAML for SkyPilot (dry run)" in out
     assert calls["launches"] == []
-    # Characterization: the ledger write happens before the dry-run return.
-    assert len(FakeLedger.records) == 1
-    assert FakeLedger.records[0].cloud_region == "eu-north-1"
+    assert not _runs(yaml_path)
 
 
 def test_no_exec_prints_patched_yaml_and_skips_launch(harness, capsys) -> None:
@@ -138,7 +162,7 @@ def test_no_exec_prints_patched_yaml_and_skips_launch(harness, capsys) -> None:
     out = capsys.readouterr().out
     assert "Skipping launch (--no-exec)" in out
     assert calls["launches"] == []
-    assert len(FakeLedger.records) == 1
+    assert not _runs(yaml_path)
 
 
 def test_static_launch_happy_path(harness) -> None:
@@ -147,7 +171,37 @@ def test_static_launch_happy_path(harness) -> None:
     assert len(calls["launches"]) == 1
     patched, kwargs = calls["launches"][0]
     assert yaml.safe_load(patched)["resources"]["infra"] == "aws/eu-north-1"
-    assert len(FakeLedger.records) == 1
+    [run] = _runs(yaml_path)
+    assert run.run_id == calls["decision"].run_id
+    assert run.status == "completed"
+    assert run.baseline_hourly_usd == pytest.approx(.53)
+    assert run.baseline_region == "us-east-1"
+    assert run.baseline_forecast_source is None
+    assert run.estimated_cost_usd == 10 and run.actual_cost_usd == 9
+    assert kwargs["cluster_name"] == f"cs-{run.run_id}"
+
+
+@pytest.mark.parametrize("forecast_timeout", [False, True])
+def test_persisted_plan_requires_forecast_carbon(harness, monkeypatch, capsys, forecast_timeout):
+    yaml_path, calls = harness
+
+    def forecast(*args, **kwargs):
+        if forecast_timeout:
+            raise ReadTimeout("forecast timed out")
+        return {"data": [{"value": 100}]}
+
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    _run(yaml_path, use_spot=False)
+
+    [run] = _runs(yaml_path)
+    assert run.status == "completed"
+    assert run.estimated_cost_usd > 0
+    assert (run.estimated_co2_kg is None) is forecast_timeout
+    output = capsys.readouterr().out
+    assert ("IT CO2 mean (ranking)=unavailable" in output) is forecast_timeout
+    if not forecast_timeout:
+        assert f"IT CO2 mean (ranking)={run.estimated_co2_kg:.2f}kg" in output
 
 
 @pytest.mark.parametrize("preview", [False, True])
@@ -187,7 +241,10 @@ def test_static_spot_orders_only_affordable_regions(harness, monkeypatch, capsys
         assert "Actual IT CO₂ estimate: unavailable" in captured.out
 
     initial = ["region-0", "region-1"] if preview else ["region-1", "region-0"]
-    assert FakeLedger.records[0].cloud_region == initial[0]
+    if preview:
+        assert not _runs(yaml_path)
+    else:
+        assert _runs(yaml_path)[0].cloud_region == initial[0]
     assert yaml.safe_load(patched)["resources"] == {
         **resources,
         "use_spot": True,
@@ -212,7 +269,7 @@ def test_explicit_aws_region_pins_ordinary_launch(harness, monkeypatch, location
     yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "resources": resources}))
     pinned = _estimate().model_copy(update={"cloud_region": "us-east-1", "expected_co2_kg_mean": 4.0})
     monkeypatch.setattr(
-        run_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **k: [_estimate(), pinned]
+        run_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **k: [pinned] if k["region_pin"] == "us-east-1" else [_estimate(), pinned]
     )
 
     _run(yaml_path)
@@ -220,7 +277,7 @@ def test_explicit_aws_region_pins_ordinary_launch(harness, monkeypatch, location
     assert yaml.safe_load(calls["launches"][0][0])["resources"] == {
         "accelerators": "T4:1", "infra": "aws/us-east-1", "use_spot": True,
     }
-    assert FakeLedger.records[0].cloud_region == "us-east-1"
+    assert _runs(yaml_path)[0].cloud_region == "us-east-1"
 
 
 def test_explicit_aws_region_limits_deadline_plan(harness, monkeypatch) -> None:
@@ -229,7 +286,7 @@ def test_explicit_aws_region_limits_deadline_plan(harness, monkeypatch) -> None:
     yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "resources": resources}))
     other = _estimate().model_copy(update={"cloud_region": "us-east-1"})
     monkeypatch.setattr(
-        run_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **k: [other, _estimate()]
+        run_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **k: [_estimate()] if k["region_pin"] == "eu-north-1" else [other, _estimate()]
     )
 
     def check_plan_inputs(reg, watt_time, job, estimates, **kwargs):
@@ -272,6 +329,7 @@ def test_validate_sky_raises_exit_zero_on_success(harness) -> None:
     assert excinfo.value.exit_code == 0
     assert len(calls["launches"]) == 1
     assert calls["launches"][0][1]["dryrun"] is True
+    assert not _runs(yaml_path)
 
 
 @pytest.mark.parametrize(
@@ -306,6 +364,8 @@ def test_empty_estimates_exits(harness, monkeypatch) -> None:
     with pytest.raises(typer.Exit) as excinfo:
         _run(yaml_path)
     assert excinfo.value.exit_code == 1
+    [run] = _runs(yaml_path)
+    assert run.status == "failed" and run.baseline_region == "us-east-1"
 
 
 def test_missing_credentials_exits(harness, monkeypatch) -> None:
@@ -320,14 +380,17 @@ def test_missing_credentials_exits(harness, monkeypatch) -> None:
     assert excinfo.value.exit_code == 1
 
 
-def test_unknown_runtime_launches_without_recording_job_totals(harness, capsys) -> None:
+def test_unknown_runtime_preserves_decision_without_prerun_totals(harness, capsys) -> None:
     yaml_path, calls = harness
     data = dict(JOB_YAML)
     del data["duration"]
     yaml_path.write_text(yaml.safe_dump(data))
     _run(yaml_path)
     assert len(calls["launches"]) == 1
-    assert FakeLedger.records == []
+    [run] = _runs(yaml_path)
+    assert run.duration_hours is run.estimated_cost_usd is run.baseline_cost_usd is None
+    assert run.useful_duration_hours == 1
+    assert run.observed_work_baseline_cost_usd == pytest.approx(.53)
     output = capsys.readouterr()
     assert "Runtime unknown" in output.err
     assert "vs estimate:" not in output.out
@@ -397,6 +460,7 @@ def test_region_selection_only_probes_opted_in_spot_launches(
         estimates=[],
         db_path=None,
         config=None,
+        run_id="run",
         spot_instance_type="g4dn.xlarge",
     )
     calls = []
@@ -438,7 +502,9 @@ def test_unmodeled_shapes_keep_resources_in_ordinary_launch(harness, capsys, res
     patched = yaml.safe_load(calls["launches"][0][0])
     assert patched["num_nodes"] == nodes
     assert resources.items() <= patched["resources"].items()
-    assert not FakeLedger.records
+    [run] = _runs(yaml_path)
+    assert run.baseline_cost_usd is run.estimated_cost_usd is run.actual_cost_usd is None
+    assert run.baseline_co2_kg is run.estimated_co2_kg is run.actual_co2_kg is None
     assert "totals unavailable" in capsys.readouterr().err
 
 
@@ -486,7 +552,9 @@ def test_unmodeled_shapes_keep_resources_in_deadline_launch(harness, monkeypatch
 
     monkeypatch.setattr(run_mod, "_execute_dynamic_run", execute)
     _run(yaml_path, finish_by=finish_by)
-    assert not FakeLedger.records
+    [run] = _runs(yaml_path)
+    assert run.baseline_cost_usd is run.estimated_cost_usd is run.actual_cost_usd is None
+    assert run.baseline_co2_kg is run.estimated_co2_kg is run.actual_co2_kg is None
 
 
 @pytest.mark.parametrize("missing", ["queue", "status", None])
@@ -524,22 +592,286 @@ def test_observation_gate_precedes_probes_and_launch(harness, monkeypatch):
     assert not calls["launches"]
 
 
-def test_managed_completion_uses_observed_job(harness, monkeypatch, capsys):
+@pytest.mark.parametrize("recoveries", [0, 1])
+def test_default_managed_completion_reaches_ledger(harness, monkeypatch, recoveries):
     yaml_path, calls = harness
 
-    def job(runner, handle, *, managed=False):
-        assert managed
-        assert yaml.safe_load(calls["launches"][0][0])["name"] == handle.cluster_name
-        handle.region = "eu-north-1"
-        return run_mod.SkyJobObservation(
-            run_mod.SkyStatus.SUCCEEDED, calls["task_start"], run_mod.datetime.now(run_mod.UTC),
-        )
+    def queue(command, **kwargs):
+        assert command == ["sky", "jobs", "queue", "--all", "--refresh", "--verbose", "--output", "json"]
+        assert kwargs["timeout"] == 30
+        start = calls["task_start"]
+        return SimpleNamespace(returncode=0, stdout=json.dumps([{
+            "job_name": yaml.safe_load(calls["launches"][0][0])["name"],
+            "job_id": 7, "status": "SUCCEEDED", "cloud": "aws", "region": "eu-north-1",
+            "submitted_at": start.timestamp(), "start_at": start.timestamp(),
+            "end_at": (start + timedelta(hours=1)).timestamp(), "recovery_count": recoveries,
+        }]))
 
-    monkeypatch.setattr(run_mod.SkyRunner, "job", job)
-    _run(yaml_path, managed=True)
+    monkeypatch.setattr(run_mod.subprocess, "run", queue)
+    _run(yaml_path, checkpoint=True)
+    [run] = _runs(yaml_path)
+    assert calls["launches"][0][1]["managed"] is True
     assert calls["launches"][0][1].get("detach", False) is False
-    assert "0.900kg" in capsys.readouterr().out
+    assert yaml.safe_load(calls["launches"][0][0])["name"] == f"cs-{run.run_id}"
+    assert run.status == "completed"
+    assert run.actual_co2_kg == (None if recoveries else .9)
+    assert run.actual_cost_usd == (None if recoveries else 9)
+    assert run.actual_duration_hours == (None if recoveries else 1)
 
+
+def test_smoke_submits_only_echo_and_creates_no_run(harness):
+    yaml_path, calls = harness
+    with pytest.raises(typer.Exit) as exc:
+        _run(yaml_path, sky_smoke=True)
+    assert exc.value.exit_code == 0
+    [(patched, kwargs)] = calls["launches"]
+    assert kwargs["down"]
+    assert yaml.safe_load(patched)["run"].startswith("echo ")
+    assert not _runs(yaml_path)
+
+
+def test_train_launch_uses_the_shared_ledger(harness):
+    yaml_path, calls = harness
+    script = yaml_path.parent / "train.py"
+    script.write_text("print('train')\n")
+    result = CliRunner().invoke(app, [
+        "train", str(script), "--launch", "--skip-preflight", "--no-checkpoint",
+        "--accelerators", "T4:1", "--duration", "1h", "--cpus", "4", "--memory", "16",
+        "--db", str(yaml_path.parent / "runs.db"),
+    ])
+    assert result.exit_code == 0, result.output
+    [run] = _runs(yaml_path)
+    assert run.status == "completed"
+    assert run.baseline_cost_usd == pytest.approx(.53)
+    assert calls["launches"][0][1]["cluster_name"] == f"cs-{run.run_id}"
+
+
+def test_foreground_interrupt_keeps_run_and_cleanup_identity(harness, monkeypatch, capsys):
+    yaml_path, _ = harness
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", interrupt)
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *_: None)
+    with pytest.raises(typer.Exit) as exc:
+        _run(yaml_path)
+    assert exc.value.exit_code == 130
+    [run] = _runs(yaml_path)
+    assert run.status == "interrupted"
+    assert f"sky down cs-{run.run_id}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("missing_carbon", [False, True])
+def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch, missing_carbon):
+    from carbonsight_core.estimator.carbon_model import (
+        OBSERVED_EXECUTION_SEGMENTS,
+        JobCarbonEstimator,
+    )
+    from carbonsight_core.estimator.power_model import expected_it_power_w
+    from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION
+    from carbonsight_core.planning import (
+        JobMode,
+        RegionPlanInput,
+        SchedulerCandidate,
+        SchedulerDecision,
+    )
+    from carbonsight_core.spot_history import SpotObservationStore
+    from carbonsight_core.watttime import LB_TO_KG
+
+    yaml_path, calls = harness
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    now = t0
+    deadline = t0 + timedelta(hours=8)
+    baseline_region, spot_region, fallback_region = "us-east-1", "us-west-2", "eu-north-1"
+    regions = {spot_region: "PACW", fallback_region: "SE"}
+    first = SchedulerCandidate(spot_region, JobMode.SPOT, .2, .1, expected_lifetime_hours=4.0)
+    fallback = replace(first, region=fallback_region, mode=JobMode.ON_DEMAND)
+    decisions = iter((
+        SchedulerDecision(first, False, 1, "spot"),
+        SchedulerDecision(None, False, 0, "wait"),
+        SchedulerDecision(fallback, True, 1, "deadline fallback"),
+    ))
+
+    def sleep(seconds):
+        nonlocal now
+        if seconds == 3600:
+            yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources={"accelerators": "H100:8"})))
+        now += timedelta(seconds=seconds)
+
+    def points(start, end, value):
+        count = int((end - start).total_seconds() / 300)
+        return [
+            {"point_time": (start + timedelta(minutes=5 * index)).isoformat(), "value": value}
+            for index in range(count)
+        ]
+
+    def get_forecast(region, **kwargs):
+        return {
+            "meta": {"units": "lbs_co2_per_mwh", "generated_at": t0.isoformat()},
+            "data": points(t0, t0 + timedelta(hours=1), 100),
+        }
+
+    def get_historical(grid, start, end):
+        return [] if missing_carbon and grid == "SE" else points(start, end, 1000)
+
+    def rank(self, job, **kwargs):
+        [run] = _runs(yaml_path)
+        assert run.status == "planning" and run.cloud_region is None
+        assert run.baseline_region == baseline_region and run.baseline_forecast_source == "WattTime"
+        return [_estimate().model_copy(update={"cloud_region": region}) for region in regions]
+
+    def sky(cmd, **kwargs):
+        cluster = cmd[-1]
+        index = int(cluster.rsplit("-", 1)[-1])
+        if cmd[1] == "down":
+            return SimpleNamespace(returncode=0, stdout="")
+        assert cmd[:4] == ["sky", "queue", "--output", "json"]
+        [run] = _runs(yaml_path)
+        assert cluster == f"cs-{run.run_id}-{index}" and run.status == "running"
+        _, launch = calls["launches"][index - 1]
+        start = launch["submitted"] + timedelta(minutes=5)
+        end = start + timedelta(minutes=10)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({cluster: [{
+            "job_id": 1, "status": "PREEMPTED" if index == 1 else "SUCCEEDED",
+            "submitted_at": launch["submitted"].timestamp(), "start_at": start.timestamp(), "end_at": end.timestamp(),
+        }]}))
+
+    def launch(patched, **kwargs):
+        calls["launches"].append((patched, kwargs | {"submitted": now}))
+        return 0
+
+    def load_registry(path):
+        registry = Registry()
+        registry._regions = {
+            ("aws", r): CloudRegionEntry(provider="aws", region_code=r, display_name=r, wt_regions=[(g, 1)])
+            for r, g in {baseline_region: "PJM", **regions}.items()
+        }
+        return registry
+
+    constraints = run_mod.PlanConstraints(deadline_utc=deadline, now_utc=t0)
+    forecast = points(t0, deadline, 100)
+    inputs = [RegionPlanInput(r, [(g, 1)], forecast) for r, g in regions.items()]
+    monkeypatch.setattr(run_mod, "load_registry", load_registry)
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda cfg: SimpleNamespace(
+        get_forecast=get_forecast, get_historical=get_historical,
+    ))
+    monkeypatch.setattr(run_mod, "JobCarbonEstimator", JobCarbonEstimator)
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", rank)
+    monkeypatch.setattr(run_mod, "_build_dynamic_plan_inputs", lambda *a, **k: (constraints, inputs))
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *a: None)
+    monkeypatch.setattr(run_mod, "_pick_region_with_dynamic_plan", lambda *a, **k: (
+        spot_region, True, _estimate(), SimpleNamespace(total_cost_usd=.7, total_carbon_kg=.2, forecast_coverage_complete=True),
+    ))
+    monkeypatch.setattr(run_mod.DynamicJob, "decide", lambda *a, **k: next(decisions))
+    monkeypatch.setattr(run_mod, "_make_prober", lambda *a: lambda region: run_mod.ProbeResult(region, "g4dn.xlarge", True))
+    monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", launch)
+    monkeypatch.setattr(run_mod.subprocess, "run", sky)
+
+    _run(yaml_path, finish_by=deadline, clock=lambda: now, sleep=sleep, poll_seconds=900, probe_before_plan=True)
+
+    [run] = _runs(yaml_path)
+    assert yaml.safe_load(yaml_path.read_text())["resources"]["accelerators"] == "H100:8"
+    assert json.loads(run.job_spec_json)["gpu_type"] == "T4"
+    assert run.status == "completed" and run.baseline_cost_usd == pytest.approx(.53)
+    assert run.duration_hours == 1 and run.actual_duration_hours == pytest.approx(1 / 3)
+    assert run.actual_duration_basis == OBSERVED_EXECUTION_SEGMENTS
+    assert run.actual_mode == "mixed" and run.use_spot is True
+    assert run.estimated_cost_usd == .7 and run.estimated_co2_kg == .2
+    expected_segments = []
+    for (region, mode), (patched, launch_data) in zip(
+        ((spot_region, "spot"), (fallback_region, "on_demand")), calls["launches"], strict=True,
+    ):
+        resources = yaml.safe_load(patched)["resources"]
+        assert resources["accelerators"] == "T4:1"
+        assert resources["infra"] == f"aws/{region}" and (resources["use_spot"] is (mode == "spot"))
+        submitted = launch_data["submitted"]
+        expected_segments.append([
+            region, mode, (submitted + timedelta(minutes=5)).isoformat(),
+            (submitted + timedelta(minutes=15)).isoformat(),
+        ])
+    assert json.loads(run.actual_segments) == expected_segments
+    assert calls["launches"][1][1]["submitted"] > t0 + timedelta(minutes=15)
+    assert run.actual_cost_usd == pytest.approx((.53 * SPOT_PRICE_FRACTION + .53 * 1.15) / 6)
+    assert (run.actual_co2_kg is None) == missing_carbon
+    with SpotObservationStore(yaml_path.parent / "runs.db") as store:
+        observations = store.observations(spot_region, "g4dn.xlarge")
+        assert {row.source for row in observations} == {"probe", "launch", "preemption"}
+        assert {row.run_id for row in observations} == {run.run_id}
+
+    result = CliRunner().invoke(app, ["report", "--db", str(yaml_path.parent / "runs.db")])
+    assert result.exit_code == 0, result.output
+    assert "Cost (1/1 compared)" in result.output and "+0.40 USD" in result.output
+    if missing_carbon:
+        assert "CO2 (0/1 compared)" in result.output
+    else:
+        job = run_mod.JobSpec(gpu_type="T4")
+        carbon_saved = expected_it_power_w(job) / 1e6 * (100 - 1000 / 3) * LB_TO_KG
+        assert "CO2 (1/1 compared)" in result.output and f"{carbon_saved:+.2f} kg" in result.output
+
+
+def test_ordered_foreground_uses_actual_region_from_structured_status(harness, monkeypatch):
+    yaml_path, _ = harness
+    planned, actual = "eu-north-1", "us-west-2"
+    alternatives = [_estimate(), _estimate().model_copy(update={"cloud_region": actual})]
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **k: alternatives)
+    run = run_mod.subprocess.run
+
+    def sky(cmd, **kwargs):
+        if cmd[1] == "status":
+            response = [{"name": cmd[-1], "cloud": "AWS", "region": actual}]
+            return SimpleNamespace(returncode=0, stdout=json.dumps(response))
+        return run(cmd, **kwargs)
+
+    monkeypatch.setattr(run_mod.subprocess, "run", sky)
+    _run(yaml_path)
+    [record] = _runs(yaml_path)
+    assert (record.cloud_region, record.actual_region, record.actual_mode) == (planned, actual, "spot")
+    assert record.actual_cost_usd == 9
+    assert json.loads(record.actual_segments)[0][:2] == [actual, "spot"]
+
+
+@pytest.mark.parametrize("forecast_samples", [1, 3])
+def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
+    harness, monkeypatch, forecast_samples,
+):
+    yaml_path, _ = harness
+    data = dict(JOB_YAML, resources={"accelerators": "T4", "region": "eu-north-1"})
+    del data["duration"]
+    yaml_path.write_text(yaml.safe_dump(data))
+    decision = datetime(2026, 1, 1, tzinfo=UTC)
+    start = decision + timedelta(minutes=45)
+    end = start + timedelta(minutes=15)
+
+    def fetch(*args, **kwargs):
+        return {
+            "meta": {"units": "lbs_co2_per_mwh", "generated_at": decision.isoformat()},
+            "data": [
+                {"point_time": (decision + timedelta(minutes=5 * i)).isoformat(), "value": 100}
+                for i in range(forecast_samples)
+            ],
+        }
+
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda cfg: SimpleNamespace(get_forecast=fetch))
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a: run_mod.SkyJobObservation(
+        run_mod.SkyStatus.SUCCEEDED, start, end,
+    ))
+    monkeypatch.setattr(
+        run_mod.JobCarbonEstimator, "observed_totals",
+        lambda *a: run_mod.ObservedTotals(duration_hours=.25, cost_usd=.1, co2_kg=.01),
+    )
+    times = iter([decision, decision, end])
+    _run(yaml_path, use_spot=False, clock=lambda: next(times))
+    [row] = _runs(yaml_path)
+    assert row.status == "completed" and row.baseline_forecast_source == "WattTime"
+    assert row.baseline_cost_usd is row.baseline_co2_kg is None
+    assert row.useful_duration_hours == .25
+    assert row.observed_work_baseline_cost_usd == pytest.approx(.53 * 1.15 * .25)
+    assert (row.observed_work_baseline_co2_kg is not None) == (forecast_samples == 3)
+    with RunLedger(yaml_path.parent / "runs.db") as ledger:
+        summary = ledger.summary()
+    assert summary.n_carbon_compared == int(forecast_samples == 3)
+    assert summary.n_cost_compared == 1
 
 
 @pytest.mark.parametrize("use_spot", [False, True])
@@ -567,9 +899,61 @@ def test_foreground_rejects_unverified_success_interval(harness, monkeypatch, ca
         submitted + timedelta(seconds=end_offset),
     )
     monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a: observation)
-    times = iter([submitted, submitted + timedelta(seconds=20)])
+    times = iter([submitted, submitted, submitted + timedelta(seconds=20)])
     _run(yaml_path, use_spot=False, clock=lambda: next(times))
     output = capsys.readouterr()
     assert "SkyPilot task timestamps unavailable or incomplete" in output.err
     assert "Inspect or tear down" in output.err
     assert "Cost estimate: unavailable" in output.out
+
+
+@pytest.mark.parametrize("full_coverage", [True, False])
+def test_deadline_plan_requires_forecast_coverage_from_every_grid(harness, monkeypatch, capsys, full_coverage):
+    yaml_path, _ = harness
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, duration="2h")))
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    registry = Registry()
+    registry._regions = {("aws", "eu-north-1"): CloudRegionEntry(
+        provider="aws", region_code="eu-north-1", display_name="EU North",
+        wt_regions=[("SE", .5), ("NORTH", .5)],
+    )}
+
+    def forecast(grid, **kwargs):
+        samples = 48 if grid == "SE" or full_coverage else 1
+        return {
+            "meta": {"generated_at": start.isoformat(), "units": "lbs_co2_per_mwh"},
+            "data_point_period_seconds": 300,
+            "data": [
+                {"point_time": (start + timedelta(minutes=5 * i)).isoformat(), "value": 100}
+                for i in range(samples)
+            ],
+        }
+
+    monkeypatch.setattr(run_mod, "load_registry", lambda path: registry)
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *args: None)
+    _run(yaml_path, use_spot=False, finish_by=start + timedelta(hours=2, minutes=45), sleep=lambda _: None)
+
+    [run] = _runs(yaml_path)
+    assert run.status == "completed" and run.estimated_cost_usd > 0
+    assert (run.estimated_co2_kg is not None) is full_coverage
+    output = capsys.readouterr().out
+    assert ("planner IT CO2=unavailable" in output) is not full_coverage
+
+
+def test_advise_marks_fallback_carbon_unavailable(harness, monkeypatch):
+    from carbonsight_cli.commands import advise as advise_mod
+
+    yaml_path, _ = harness
+    unavailable = _estimate().model_copy(update={"carbon_available": False})
+    monkeypatch.setattr(advise_mod, "WattTimeClient", lambda config: object())
+    monkeypatch.setattr(advise_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **kw: [unavailable])
+    runner = CliRunner()
+    args = ["advise", "--yaml", str(yaml_path)]
+    table = runner.invoke(app, args)
+    assert table.exit_code == 0 and "unavailable" in table.output
+    result = runner.invoke(app, args + ["--json"])
+    assert result.exit_code == 0, result.output
+    [row] = json.loads(result.output)
+    assert row["expected_cost_usd"] == 10
+    assert row["expected_co2_kg_mean"] is row["expected_co2_kg_p10"] is row["expected_co2_kg_p90"] is None

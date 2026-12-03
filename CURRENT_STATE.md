@@ -62,12 +62,12 @@ Key behavior from the code:
 - **Dynamic planner (deadline)**: YAML `carbonsight.finish_by` or `--finish-by` prints a `planning/plan_dynamic_job` simulation (greedy spot, idle/wait, Safety Net on-demand fallback) and then runs a monitored loop (`planning/DynamicJob` driven from `run.py`): launch, poll, and relaunch after an observed preemption (`--poll-seconds`, `--idle-tick-hours`). The SkyPilot polling/launch path is covered by fake-runner tests only and still needs a manual check on a real AWS account. Spot lifetimes use an **assumed** 4h prior (labeled as such, not AWS data) until observations exist; launches, observed preemptions and pre-plan launch-then-terminate probes are stored in local SQLite (`spot_observations` in `runs.db`) and replayed on later runs. With a deadline the CLI also fetches AWS Spot Instance Advisor bands (undocumented, coarse, trailing 30 days; fails open) and uses them only as relative regional weights on that prior; the posterior switches to Nelson–Aalen after 5 observed preemptions in a region. With `--probe`, a real Spot-enabled deadline launch runs one AWS Spot probe per candidate region before planning. Probes bill real GPU instances, require vCPU quota, and still need verification on a real AWS account. The advisor fetch, the pre-plan probe wiring and the hybrid prior are covered by unit tests with fake data only. Optional `carbon_budget_kg` / `carbon_price` in YAML or via CLI (CLI overrides only when passed).
 - **YAML → SkyPilot**: `duration` and the `carbonsight` block are read for planning then **stripped** from the patched YAML sent to SkyPilot.
 - **Checkpoint resilience**: `--checkpoint` (default ON) wraps the training command with automatic checkpoint saving and resume. Detects the ML framework (HuggingFace, Lightning, PyTorch) via AST analysis, mounts persistent SkyPilot Storage at `/ckpt`, and injects a shim that handles SIGTERM → SIGINT for graceful saves on preemption. Auto-enables `--managed` (SkyPilot managed spot) when spot + checkpoint are both on. Customizable with `--checkpoint-bucket` (explicit S3 URI) and `--checkpoint-interval` (steps, default 500). Disable with `--no-checkpoint`.
-- **Run tracking**: each run is persisted to a SQLite ledger (`~/.carbonsight/runs.db` by default, overridable with `--db` or `CARBONSIGHT_DB`). Baseline is `us-east-1` on-demand/spot (matching `--spot`).
+- **Run tracking**: a real launch commits a decision to SQLite (`~/.carbonsight/runs.db` by default, overridable with `--db` or `CARBONSIGHT_DB`). The baseline models immediate launch on the cheapest eligible on-demand AWS option. Launch outcomes use the same ID. Preview, validation and smoke modes create no run row.
 - **Dry run**: `--dry-run` prints SkyPilot-ready patched YAML and exits
 - **No exec**: `--no-exec` prints patched YAML and exits (after choosing region)
 - **SkyPilot checks**: `--validate-sky` runs `sky launch --dryrun`; `--sky-smoke` launches a minimal echo job with `--down`
 - **AWS preflight**: enabled by default (`--skip-preflight` to disable); intersects registry with account-enabled regions, checks GPU Service Quotas (the spot or on-demand quota family that matches the launch), and EC2 instance type offerings per region. Quota, instance availability, and enabled-regions checks all extend `BaseAWSProvider` (`cloud/aws/base.py`).
-- **After a successful SkyPilot launch**: attempts to compute **actual CO₂** using **historical MOER** over the wall-clock run window and compares to the estimate.
+- **Observed execution**: runs use structured SkyPilot task timestamps, observed placement and purchase mode. Historical MOER and compute cost estimates can be available independently. Managed launches wait for completion and match the job by its unique run name. Recovered managed jobs retain their completion status with totals unavailable without per-attempt history. Unknown duration leaves pre-run totals empty and can compare using one observed task window.
 
 Relevant code:
 
@@ -148,11 +148,11 @@ Relevant code:
 
 ### 6) View run history (`carbonsight history`)
 
-Lists all recorded runs from the SQLite ledger: ID, date, region, GPU, duration, spot flag, estimated CO₂ and cost.
+Shows the immediate on-demand baseline, plan, observed outcome and savings for each tracked run, including unfinished and legacy/unverified rows.
 
 ### 7) Cumulative savings report (`carbonsight report`)
 
-Prints total estimated CO₂/cost vs baseline (us-east-1), with absolute and percentage savings.
+Shows signed savings across comparable completed runs, with separate carbon and cost coverage counts. The dashboard includes a placement breakdown and projected checkpoint impact.
 
 ## What it does *not* do yet (important limitations)
 

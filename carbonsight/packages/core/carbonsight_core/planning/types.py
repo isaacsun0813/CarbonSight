@@ -73,6 +73,7 @@ class RegionPlanInput:
     watttime_regions: list[tuple[str, float]]
     forecast_points: list[dict]
     mapping_confidence: float = 1.0
+    forecast_period_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,3 +162,4 @@ class DynamicPlanResult:
     total_carbon_kg: float
     # Separate from deadline_met: work can finish in time and still exceed carbon_budget_kg.
     carbon_budget_met: bool = True
+    forecast_coverage_complete: bool = False

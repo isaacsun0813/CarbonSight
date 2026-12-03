@@ -89,8 +89,12 @@ def finish_by_from_yaml(
 def carbonsight_block_from_yaml(path: Path) -> dict:
     """Return the ``carbonsight`` mapping from a task YAML, or ``{}``."""
     data: dict = yaml.safe_load(path.read_text()) or {}
-    cs = data.get("carbonsight")
-    return cs if isinstance(cs, dict) else {}
+    return carbonsight_block_from_task(data)
+
+
+def carbonsight_block_from_task(task: dict) -> dict:
+    block = task.get("carbonsight")
+    return block if isinstance(block, dict) else {}
 
 
 def resolve_finish_by(
@@ -162,12 +166,12 @@ def strip_carbonsight_only_yaml_keys(data: dict) -> dict:
     return cleaned
 
 
-def job_spec_from_sky_yaml(path: Path) -> JobSpec:
+def job_spec_from_sky_yaml(path: Path, *, task: dict | None = None) -> JobSpec:
     """SkyPilot-style YAML → JobSpec.
 
     GPU utilization for the power model is set via CLI ``--gpu-util`` or ``--nvidia-smi``.
     """
-    data: dict = yaml.safe_load(path.read_text()) or {}
+    data = task if task is not None else (yaml.safe_load(path.read_text()) or {})
     resources = data.get("resources") or {}
     accelerators = resources.get("accelerators")
     instance_type = resources.get("instance_type")
@@ -199,7 +203,7 @@ def job_spec_from_sky_yaml(path: Path) -> JobSpec:
         gpu_type=gpu_type,
         gpu_count=gpu_count,
         **({"duration_hours": parse_duration_hours(duration)} if duration is not None else {}),
-        gpu_power_limit_w=carbonsight_block_from_yaml(path).get("gpu_power_limit_w"),
+        gpu_power_limit_w=carbonsight_block_from_task(data).get("gpu_power_limit_w"),
         cpu_count=shapes["cpus"],
         mem_gib=shapes["memory"],
         num_nodes=data.get("num_nodes", 1),
@@ -255,13 +259,15 @@ def ensure_job_inputs(yaml_path: Path, gpu_util: float | None) -> None:
         raise typer.Exit(1)
 
 
-def load_job_spec(yaml_path: Path, *, gpu_util: float | None, nvidia_smi: bool) -> JobSpec:
+def load_job_spec(
+    yaml_path: Path, *, gpu_util: float | None, nvidia_smi: bool, task: dict | None = None,
+) -> JobSpec:
     """Load the ``JobSpec`` and apply CLI GPU telemetry, warning if sampling failed.
 
     Assumes ``ensure_job_inputs`` has already run.
     """
     try:
-        job = job_spec_from_sky_yaml(yaml_path)
+        job = job_spec_from_sky_yaml(yaml_path, task=task)
         gpu_power_limit_w(job)
     except ValueError as err:
         typer.echo(f"Error: {err}", err=True)

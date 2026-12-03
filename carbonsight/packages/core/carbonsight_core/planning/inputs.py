@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 
+from carbonsight_core.estimator.carbon_model import MOER_PERIOD_SECONDS
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.types import PlanConstraints, RegionPlanInput
@@ -35,7 +36,7 @@ def build_region_plan_inputs(
             forecasts = [
                 (
                     weight,
-                    watt_time.get_forecast(wt_region, horizon_hours=horizon_hours).get("data", []),
+                    watt_time.get_forecast(wt_region, horizon_hours=horizon_hours),
                 )
                 for wt_region, weight in entry.wt_regions
             ]
@@ -44,10 +45,10 @@ def build_region_plan_inputs(
         values_by_region = [
             (weight, {
                 point["point_time"]: float(point["value"])
-                for point in points
+                for point in forecast.get("data", [])
                 if point.get("value") is not None and math.isfinite(float(point["value"]))
             })
-            for weight, points in forecasts
+            for weight, forecast in forecasts
         ]
         if not values_by_region:
             continue
@@ -64,12 +65,24 @@ def build_region_plan_inputs(
             }
             for point_time in point_times
         ]
+        try:
+            periods = [
+                float(forecast.get(
+                    "data_point_period_seconds",
+                    (forecast.get("meta") or {}).get("data_point_period_seconds", MOER_PERIOD_SECONDS),
+                ))
+                for _, forecast in forecasts
+            ]
+            common_period = min(periods) if all(math.isfinite(period) and period > 0 for period in periods) else None
+        except (TypeError, ValueError, OverflowError):
+            common_period = None
         inputs.append(
             RegionPlanInput(
                 cloud_region=entry.region_code,
                 watttime_regions=list(entry.wt_regions),
                 forecast_points=sorted(points, key=lambda p: p["point_time"]),
                 mapping_confidence=entry.s_source,
+                forecast_period_seconds=common_period,
             )
         )
     return inputs

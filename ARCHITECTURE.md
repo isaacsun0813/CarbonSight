@@ -161,8 +161,8 @@ Example: [`examples/skypilot/train.yaml`](../examples/skypilot/train.yaml).
 
 `duration` is an optional runtime estimate. If omitted, the shared estimator uses
 one hour as a comparison window and labels this in result notes; it does not predict
-job length. CLI output warns that these are hourly comparisons. Unknown-runtime
-launches skip job-total ledger estimates. Deadline and delayed-start planning require
+job length. CLI output labels this comparison. Unknown-duration runs keep the
+frozen hourly baseline and leave pre-run job totals empty. Deadline and delayed-start planning require
 an explicit positive duration. The live deadline loop requires observed SkyPilot
 success and continues monitoring beyond the estimated duration, up to the deadline.
 See [research references](papers/README.md) for the distinction between SkyPilot's
@@ -179,6 +179,16 @@ capacity or account headroom. The price model uses representative per-GPU rates
 and excludes setup, storage, transfers and other billing charges. Equal prices
 are resolved by region code. A region without a grid mapping can still win.
 
+Each real `run` or `train --launch` commits the baseline before ranking and
+attaches the chosen plan and terminal evidence to that run ID. Every launch
+attempt uses the task YAML read during validation. The ledger leaves planned
+carbon empty when the immediate ranking uses fallback grid intensity or the
+deadline plan lacks forecast coverage across all its active windows. Advice
+and launch output label missing forecast carbon unavailable (JSON uses null). The same ID
+links unmanaged clusters and run-specific Spot observations. Dry runs, no-exec,
+SkyPilot validation and smoke tests create no run row. A process loss can leave a
+planning or running record visible.
+
 The snapshot keeps the decision time, price source and any captured WattTime
 forecast. Carbon requires valid MOER units, issuance by the decision time and
 coverage from every weighted grid over the comparison window. An unknown
@@ -189,7 +199,7 @@ resources uses forecast carbon when GPU prices are unavailable.
 
 ### Dynamic planner (`finish_by`)
 
-When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and after a confirmed Spot preemption or capacity rejection re-decides and relaunches (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
+When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and can re-decide after a structured preemption event or confirmed Spot capacity rejection (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
 
 **Spot lifetime prior (honesty).** The planner needs an expected spot lifetime per region. The baseline (`ASSUMED_SPOT_MEAN_LIFETIME_HOURS`, 4h) is a placeholder, **not** AWS data. The CLI labels whether estimates come from assumptions, pooled history, or regional history, and whether Advisor bands influence the prior. Preemptions in the advisory simulation are labeled "simulated preemption" and are never recorded. Real observations accumulate in a local SQLite table (`spot_observations`, default `~/.carbonsight/runs.db`, override `--db` / `CARBONSIGHT_DB`; module `carbonsight_core/spot_history.py`, no auth beyond a stub `StoreAuthenticator`): spot launch results (`launch`), observed preemptions (`preemption`) and probes (`probe`). On the next run that history is replayed into the survival model (`planning/survival.py`); a streak is closed as right-censored, not chained, when the run changes or an optional max gap is exceeded. Lifetime buckets default to 0.25h; that resolution does not establish the precision of sparse observations. Confirmed capacity failures count as unavailable. Earlier versions also recorded other launch errors as unavailable, so historical observations may include configuration failures.
 

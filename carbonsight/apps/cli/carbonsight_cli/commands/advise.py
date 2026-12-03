@@ -65,7 +65,13 @@ def run_advise(
     )
 
     if json_out:
-        typer.echo(json.dumps([r.model_dump(mode="json") for r in visible], indent=2))
+        rows = []
+        for estimate in visible:
+            row = estimate.model_dump(mode="json")
+            if not estimate.carbon_available:
+                row.update(expected_co2_kg_mean=None, expected_co2_kg_p10=None, expected_co2_kg_p90=None)
+            rows.append(row)
+        typer.echo(json.dumps(rows, indent=2))
         return
 
     premium_pct = int(max_cost_premium * 100)
@@ -80,8 +86,8 @@ def run_advise(
         premium = (row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0
         table.add_row(
             f"{row.cloud}/{row.cloud_region}",
-            f"{row.expected_co2_kg_mean:.2f}",
-            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}",
+            f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unavailable",
+            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unavailable",
             f"${row.expected_cost_usd:.2f}",
             f"+{premium:.0f}%",
             f"{row.mapping_confidence:.2f}",
