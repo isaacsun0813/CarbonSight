@@ -9,22 +9,20 @@ Run from ``carbonsight/``:  pytest tests/unit/test_tier1_oracle.py -v
 
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from typer.main import get_command
-
+from carbonsight_cli.commands.run import patch_sky_yaml_with_cloud_region
 from carbonsight_cli.main import app
 from carbonsight_core.estimator.carbon_model import estimate_job_carbon_in_region
 from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION, estimate_cost_usd
 from carbonsight_core.models import JobSpec
 from carbonsight_core.scheduler import ScheduleChoice, pick_lowest_carbon_start
 from carbonsight_core.tracking import LedgerSummary, RunLedger, RunRecord
+from typer.main import get_command
 
-from carbonsight_cli.commands.run import patch_sky_yaml_with_cloud_region
-
-UTC = timezone.utc
+UTC = UTC
 
 
 def _job(gpu_type: str = "A100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
@@ -208,26 +206,21 @@ class TestRunLedger:
         led.record(_rec("r2", 20.0, 5.0, 200.0, 70.0))
         assert {r.run_id for r in led.all()} == {"r1", "r2"}
 
-    def test_summary_aggregates_savings(self, tmp_path: Path) -> None:
+    def test_summary_keeps_legacy_out_of_savings(self, tmp_path: Path) -> None:
         led = RunLedger(tmp_path / "runs.db")
-        led.record(_rec("r1", 10.0, 4.0, 100.0, 35.0))
-        led.record(_rec("r2", 20.0, 5.0, 200.0, 70.0))
+        led.record(_rec("r1", 10, 4, 100, 35))
+        led.record(_rec("r2", 20, 5, 200, 70))
         s = led.summary()
         assert isinstance(s, LedgerSummary)
         assert s.n_runs == 2
-        assert s.total_baseline_co2_kg == pytest.approx(30.0)
-        assert s.total_estimated_co2_kg == pytest.approx(9.0)
-        assert s.total_co2_saved_kg == pytest.approx(21.0)
-        assert s.co2_saved_pct == pytest.approx(70.0)
-        assert s.total_cost_saved_usd == pytest.approx(195.0)
-        assert s.cost_saved_pct == pytest.approx(65.0)
+        assert s.n_completed == s.n_carbon_compared == s.n_cost_compared == 0
 
     def test_summary_empty_is_zeroed_no_div_by_zero(self, tmp_path: Path) -> None:
         s = RunLedger(tmp_path / "runs.db").summary()
         assert s.n_runs == 0
         assert s.total_co2_saved_kg == pytest.approx(0.0)
-        assert s.co2_saved_pct == pytest.approx(0.0)
-        assert s.cost_saved_pct == pytest.approx(0.0)
+        assert s.co2_saved_pct is None
+        assert s.cost_saved_pct is None
 
 
 # ---------------------------------------------------------------------------
