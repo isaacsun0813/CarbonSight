@@ -7,12 +7,15 @@ No Typer commands are defined here, and no helper encodes a command's
 credential policy or output format — callers keep those.
 """
 
+import re
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 import typer
 import yaml
+from carbonsight_core.cloud.aws.gpu_catalog import aws_accelerators_for_instance
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.estimator.pricing import configure_pricing
@@ -25,28 +28,28 @@ from carbonsight_core.paths import (
 from carbonsight_core.telemetry.nvidia_smi import sample_mean_gpu_utilization_from_nvidia_smi
 
 
-def parse_sky_accelerators_string(acc: str) -> tuple[str, int]:
-    """SkyPilot accelerators → (gpu_type, gpu_count). Supports 'A100:1' and '1x A100'."""
-    gpu_count, gpu_type = 1, "A100"
-    if not acc:
-        return gpu_type, gpu_count
-    acc = acc.strip()
-    if "x" in acc or "X" in acc:
-        parts = acc.replace("x", " ").replace("X", " ").split()
-        if len(parts) >= 2:
-            try:
-                gpu_count = int(parts[0])
-                gpu_type = parts[1].split(":")[0] if ":" in parts[1] else parts[1]
-            except ValueError:
-                gpu_type = parts[0]
-    elif ":" in acc:
-        left, right = acc.split(":", 1)
-        gpu_type = left.strip()
-        try:
-            gpu_count = int(right.strip().split(":")[-1])
-        except ValueError:
-            pass
-    return gpu_type, gpu_count
+def parse_sky_accelerators(acc: Any) -> tuple[str, int | float]:
+    if acc is None or acc == "":
+        return "A100", 1
+    if isinstance(acc, dict) and len(acc) == 1:
+        gpu_type, count = next(iter(acc.items()))
+    elif isinstance(acc, str) and (match := re.fullmatch(r"\s*(\d+)\s*[xX]\s*([^:\s]+)\s*", acc)):
+        count, gpu_type = match.groups()
+    elif isinstance(acc, str):
+        gpu_type, sep, count = acc.partition(":")
+        count = count.strip() if sep else 1
+    else:
+        raise ValueError("Specify one GPU type and a positive accelerator count.")
+    error = "Specify one GPU type and a positive accelerator count."
+    if not isinstance(gpu_type, str) or not re.fullmatch(r"[^:\s]+", gpu_type.strip()):
+        raise ValueError(error)
+    try:
+        quantity = Decimal(str(count))
+    except InvalidOperation as err:
+        raise ValueError(error) from err
+    if not quantity.is_finite() or quantity <= 0:
+        raise ValueError(error)
+    return gpu_type.strip(), int(quantity) if quantity == quantity.to_integral_value() else float(quantity)
 
 
 def parse_duration_hours(raw: Any) -> float:
@@ -166,16 +169,42 @@ def job_spec_from_sky_yaml(path: Path) -> JobSpec:
     """
     data: dict = yaml.safe_load(path.read_text()) or {}
     resources = data.get("resources") or {}
-    acc = resources.get("accelerators") or ""
-    gpu_type, gpu_count = parse_sky_accelerators_string(acc if isinstance(acc, str) else "")
+    accelerators = resources.get("accelerators")
+    instance_type = resources.get("instance_type")
+    pinned = aws_accelerators_for_instance(instance_type)
+    if accelerators in (None, ""):
+        gpu_type, gpu_count = pinned or ("CPU", 0)
+    else:
+        gpu_type, gpu_count = parse_sky_accelerators(accelerators)
+        if pinned and (gpu_type.upper(), gpu_count) != pinned:
+            raise ValueError(
+                f"{instance_type} requires {pinned[0]}:{pinned[1]}; "
+                f"requested {gpu_type}:{gpu_count}."
+            )
+    constraints = {
+        key: value for key, value in resources.items()
+        if key not in {
+            "accelerators", "instance_type", "cpus", "memory", "cloud", "region", "zone", "infra", "use_spot", "disk_size",
+        } and value is not None
+    }
+    shapes = {}
+    for key in ("cpus", "memory"):
+        value = resources.get(key)
+        if isinstance(value, str) and value.endswith("+"):
+            constraints[key] = value
+            value = value[:-1]
+        shapes[key] = value
     duration = data.get("duration")
     return JobSpec(
         gpu_type=gpu_type,
         gpu_count=gpu_count,
         **({"duration_hours": parse_duration_hours(duration)} if duration is not None else {}),
         gpu_power_limit_w=carbonsight_block_from_yaml(path).get("gpu_power_limit_w"),
-        cpu_count=resources.get("cpus"),
-        mem_gib=resources.get("memory"),
+        cpu_count=shapes["cpus"],
+        mem_gib=shapes["memory"],
+        num_nodes=data.get("num_nodes", 1),
+        instance_type=instance_type,
+        constraints=constraints,
     )
 
 
@@ -231,8 +260,8 @@ def load_job_spec(yaml_path: Path, *, gpu_util: float | None, nvidia_smi: bool) 
 
     Assumes ``ensure_job_inputs`` has already run.
     """
-    job = job_spec_from_sky_yaml(yaml_path)
     try:
+        job = job_spec_from_sky_yaml(yaml_path)
         gpu_power_limit_w(job)
     except ValueError as err:
         typer.echo(f"Error: {err}", err=True)
