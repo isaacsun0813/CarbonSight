@@ -728,7 +728,7 @@ def test_deadline_cancellation_keeps_observed_window_and_failure_exit(monkeypatc
     assert len(runner.launched) == 1
 
 
-@pytest.mark.parametrize("interrupt", ["idle", "cleanup", "planner_interrupt", "planner_failure", "estimator_failure"])
+@pytest.mark.parametrize("interrupt", ["idle", "cleanup", "planner_interrupt", "planner_failure", "estimator_failure", "estimator_interrupt"])
 def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(monkeypatch, interrupt):
     clock = FakeClock(T0)
     decision = _spot_decision()
@@ -758,10 +758,12 @@ def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(
         clock.sleep(seconds)
 
     def estimate(*args, **kwargs):
+        if interrupt == "estimator_interrupt":
+            raise KeyboardInterrupt
         raise RuntimeError("estimator unavailable")
 
     monkeypatch.setattr(run_mod, "DynamicJob", ScriptedRun)
-    if interrupt == "estimator_failure":
+    if interrupt in {"estimator_failure", "estimator_interrupt"}:
         monkeypatch.setattr(run_mod.JobCarbonEstimator, "observed_totals", estimate)
     status = SkyStatus.PREEMPTED if interrupt == "idle" else SkyStatus.SUCCEEDED
     outcome = run_mod._execute_dynamic_run(
@@ -774,7 +776,7 @@ def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(
     assert outcome.segments == [(REGION, "spot", T0, T0 + timedelta(minutes=15))]
     assert outcome.segments_complete and outcome.totals.duration_hours == 0.25
     assert outcome.totals.co2_kg is None
-    if interrupt == "estimator_failure":
+    if interrupt in {"estimator_failure", "estimator_interrupt"}:
         assert outcome.totals.cost_usd is None
     else:
         assert outcome.totals.cost_usd > 0

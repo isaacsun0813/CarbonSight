@@ -521,7 +521,6 @@ class ExecutionResult:
     failed: str | None = None
     handle: SkyHandle | None = None
     interrupted: bool = False
-    estimate_interrupted: bool = False
     segments: list[ObservedSegment] = field(default_factory=list)
     totals: ObservedTotals = field(default_factory=ObservedTotals)
     duration_basis: str | None = None
@@ -749,7 +748,7 @@ def _run_dynamic_loop(
                 break
             submitted_at = now
             try:
-                new_handle = runner.launch(chosen.region, chosen.mode)
+                handle = runner.launch(chosen.region, chosen.mode)
             except KeyboardInterrupt:
                 handle = runner.attempted_handle
                 if handle is not None:
@@ -768,7 +767,7 @@ def _run_dynamic_loop(
                 out.failed = str(exc)
                 break
             provisioned_at = clock()
-            if new_handle is None:
+            if handle is None:
                 launch_failures += 1
                 if chosen.mode == JobMode.SPOT:
                     failed_spot_regions.add(chosen.region)
@@ -796,7 +795,6 @@ def _run_dynamic_loop(
 
             launch_failures = 0
             failed_spot_regions.clear()
-            handle = new_handle
             segment_open = True
             if decision.safety_net:
                 state = dyn.fallback_to_ondemand(state, decision, run_to_completion=False)
@@ -841,17 +839,14 @@ def _execute_dynamic_run(
 ) -> DynamicLoopOutcome:
     t0 = clock()
     constraints = replace(constraints, now_utc=t0)
-    events: list[DynamicPlanEvent] = []
-    bucket_hours = DEFAULT_BUCKET_HOURS
     dyn = DynamicJob(
         job,
         constraints,
         region_inputs,
-        events,
+        [],
         simulate_preemption=False,
         observations=observations,
         on_observation=on_observation,
-        lifetime_bucket_hours=bucket_hours,
         advisor_bands=advisor_bands,
     )
     state = dyn.make_initial_state()
@@ -860,7 +855,7 @@ def _execute_dynamic_run(
         f"\nDynamic run: deadline {constraints.deadline_utc.isoformat()}, "
         f"polling every {poll_seconds:g}s, idle tick {idle_tick_hours:g}h."
     )
-    _echo_lifetime_prior(observations, bucket_hours, advisor_bands)
+    _echo_lifetime_prior(observations, DEFAULT_BUCKET_HOURS, advisor_bands)
     outcome = _run_dynamic_loop(
         dyn,
         state,
@@ -883,6 +878,8 @@ def _execute_dynamic_run(
             outcome.interrupted = True
         except Exception as exc:
             typer.echo(f"Warning: planner summary unavailable: {exc}", err=True)
+    if outcome.status == "completed" and not outcome.failed:
+        outcome.exit_code = 0
     _estimate_execution(
         outcome, job, watt_time, {r.cloud_region: r.watttime_regions for r in region_inputs},
         basis=OBSERVED_EXECUTION_SEGMENTS,
@@ -908,7 +905,6 @@ def _execute_dynamic_run(
             f"{constraints.carbon_budget_kg:.2f}kg.",
             err=True,
         )
-    outcome.exit_code = 0
     return outcome
 
 
@@ -1219,7 +1215,6 @@ class _LaunchContext:
     ordinary_spot_regions: list[str] = field(default_factory=list)
     ckpt_patch: CheckpointYamlPatch | None = None
     patched: str = ""
-    sky_cwd: Path | None = None
 
     def _patched_yaml_for_launch(self, region: str, spot: bool) -> str:
         """SkyPilot YAML for one dynamic-loop launch in ``region``."""
@@ -1536,7 +1531,7 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
     assert ctx.plan_constraints is not None and ctx.region_inputs is not None
     runner = SkyRunner(
         ctx._patched_yaml_for_launch,
-        cwd=ctx.sky_cwd,
+        cwd=ctx.yaml_path.parent.resolve(),
         run_id=ctx.run_id,
         yes=options.yes,
     )
@@ -1596,8 +1591,6 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
 def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
     """Patch the YAML and run the selected launch mode (or a non-launch exit)."""
     options = ctx.options
-    best = ctx.best
-    assert best is not None  # set by _select_region
     patched = build_patched_yaml_text(
         ctx.yaml_path, ctx.cloud, ctx.region, use_spot=ctx.use_spot, ckpt_patch=ctx.ckpt_patch,
         force_on_demand=not options.use_spot,
@@ -1612,7 +1605,6 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
         patched = yaml.safe_dump(data, sort_keys=False)
     ctx.patched = patched
     sky_cwd = ctx.yaml_path.parent.resolve()
-    ctx.sky_cwd = sky_cwd
 
     if options.dry_run:
         typer.echo("\n--- Patched YAML for SkyPilot (dry run) ---")
@@ -1692,7 +1684,7 @@ def _estimate_execution(
             if missing:
                 outcome.detail = f"unavailable post-run {' and '.join(missing)} evidence"
         except KeyboardInterrupt:
-            outcome.estimate_interrupted = True
+            outcome.exit_code = 130
             outcome.detail = "post-run estimation interrupted"
         except Exception:
             outcome.detail = "post-run estimates unavailable"
@@ -1804,15 +1796,6 @@ def _require_launch_capabilities(ctx: _LaunchContext) -> None:
         )
 
 
-def _exit_execution(outcome: ExecutionResult | None) -> None:
-    if outcome is None:
-        return
-    if outcome.interrupted or outcome.estimate_interrupted:
-        raise typer.Exit(130)
-    if outcome.exit_code != 0:
-        raise typer.Exit(outcome.exit_code)
-
-
 def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
     """Shared implementation for ``run`` and ``train``.
 
@@ -1824,7 +1807,12 @@ def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
     _select_region(ctx)
     _record_run(ctx)
     _build_checkpoint_patch(ctx)
-    _exit_execution(_dispatch_launch(ctx))
+    outcome = _dispatch_launch(ctx)
+    if outcome is not None:
+        if outcome.interrupted:
+            raise typer.Exit(130)
+        if outcome.exit_code != 0:
+            raise typer.Exit(outcome.exit_code)
 
 
 def run_cmd(

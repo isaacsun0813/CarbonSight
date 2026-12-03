@@ -524,10 +524,8 @@ def test_observation_gate_precedes_probes_and_launch(harness, monkeypatch):
     assert not calls["launches"]
 
 
-def test_managed_completion_uses_observed_job(harness, monkeypatch):
+def test_managed_completion_uses_observed_job(harness, monkeypatch, capsys):
     yaml_path, calls = harness
-    outcomes = []
-    monkeypatch.setattr(run_mod, "_exit_execution", outcomes.append)
 
     def job(runner, handle, *, managed=False):
         assert managed
@@ -540,8 +538,7 @@ def test_managed_completion_uses_observed_job(harness, monkeypatch):
     monkeypatch.setattr(run_mod.SkyRunner, "job", job)
     _run(yaml_path, managed=True)
     assert calls["launches"][0][1].get("detach", False) is False
-    assert outcomes[0].status == "completed"
-    assert outcomes[0].totals.co2_kg == .9
+    assert "0.900kg" in capsys.readouterr().out
 
 
 
