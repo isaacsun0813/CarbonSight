@@ -250,11 +250,11 @@ class RunLedger:
 
     def record(self, rec: RunRecord) -> None:
         values = {field.name: getattr(rec, field.name) for field in fields(rec)}
-        if rec.baseline_carbon_available:
-            values["baseline_carbon_available"] = (
-                rec.duration_hours is not None
-                and _calculate_baseline_carbon(rec, rec.duration_hours) is not None
+        if rec.baseline_carbon_available and rec.baseline_policy == IMMEDIATE_BASELINE_POLICY:
+            values["baseline_co2_kg"] = (
+                _calculate_baseline_carbon(rec, rec.duration_hours) if rec.duration_hours is not None else None
             )
+            values["baseline_carbon_available"] = values["baseline_co2_kg"] is not None
         for name in _DATE_FIELDS:
             if values[name] is not None:
                 values[name] = values[name].isoformat()

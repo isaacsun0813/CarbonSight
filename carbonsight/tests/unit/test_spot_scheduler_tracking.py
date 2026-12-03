@@ -325,7 +325,7 @@ def test_summary_pairs_each_metric_and_keeps_negative_savings(tmp_path, monkeypa
             moer = base_carbon / (it_mwh(expected_it_power_w(job), 2) * LB_TO_KG)
             grid = ["PJM", 1, 7200, [{"point_time": start.isoformat(), "value": moer}], start.isoformat()]
             ledger.start(run_id, job, ImmediateBaseline(
-                start, region="us-east-1", co2_kg=base_carbon, cost_usd=base_cost,
+                start, region="us-east-1", co2_kg=base_carbon + 123, cost_usd=base_cost,
                 forecast_source="WattTime", forecast=json.dumps([grid]), forecast_end_utc=segments[0][3],
             ))
             ledger.plan(run_id, region="eu-north-1", use_spot=True, co2_kg=1, cost_usd=2)
