@@ -82,8 +82,8 @@ class ActualRunResult(BaseModel):
     actual_start_utc: datetime
     actual_end_utc: datetime
     actual_duration_hours: float
-    actual_co2_kg: float
-    actual_cost_usd: float
+    actual_co2_kg: float | None
+    actual_cost_usd: float | None
     estimated_co2_kg: float = Field(..., description="Pre-run estimate (mean) for comparison")
     co2_savings_vs_estimate_pct: float = Field(
         ..., description="(estimated - actual) / estimated * 100; positive = used less than predicted"
