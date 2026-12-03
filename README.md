@@ -35,7 +35,7 @@ Cloud ML training uses electricity; grids differ by hour and region. CarbonSight
 4. **Advise** — Rank regions for a SkyPilot-style YAML:
 
    ```bash
-   carbonsight advise --yaml examples/skypilot/train.yaml --json
+   carbonsight advise --yaml ../examples/skypilot/train.yaml --spot --json
    ```
 
    Or point at a **Python file** (CarbonSight builds a temporary SkyPilot task):
@@ -46,6 +46,22 @@ Cloud ML training uses electricity; grids differ by hour and region. CarbonSight
    ```
 
 5. **Optional: launch** — With SkyPilot installed, `carbonsight run` or `carbonsight train script.py --launch` can patch `cloud`/`region` and call `sky launch` (see `carbonsight/README.md`).
+
+6. **Preview and inspect results** — From `carbonsight/`, preview the same Spot job without launching:
+
+   ```bash
+   carbonsight run ../examples/skypilot/train.yaml --dry-run
+   carbonsight history
+   carbonsight report
+   ```
+
+   Advice and dry runs do not create history entries. Real `run` and `train --launch`
+   executions save results locally in `~/.carbonsight/runs.db`; use `--db PATH` on
+   run, history, report or dashboard to select another SQLite file. Reports show
+   estimated differences versus the cheapest modeled immediate on-demand option.
+   Runtime estimates and grid forecast error affect these differences. Positive
+   means below the benchmark; negative means above it. Missing evidence remains
+   unavailable, and cost and carbon can have different comparison counts.
 
 ## Contributing
 

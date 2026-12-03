@@ -39,11 +39,8 @@ def run_advise(
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
     if not config.watttime_username or not config.watttime_password:
-        if json_out:
-            typer.echo("[]")
-        else:
-            typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD to get recommendations.")
-        return
+        typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD to get recommendations.", err=True)
+        raise typer.Exit(1)
 
     watt_time = WattTimeClient(config)
     ranking = AwsRegionRankingService(reg, watt_time)

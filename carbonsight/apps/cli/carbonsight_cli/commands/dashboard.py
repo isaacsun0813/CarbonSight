@@ -18,7 +18,7 @@ from rich.table import Table
 from rich.text import Text
 
 from carbonsight_cli.commands.history import run_history_table
-from carbonsight_cli.commands.report import savings_text
+from carbonsight_cli.commands.report import BENCHMARK_LABEL, COMPARISON_NOTE, savings_text
 from carbonsight_cli.commands.run import _resolve_db_path
 
 MEAN_SPOT_LIFETIME_HOURS = 4.0
@@ -39,7 +39,7 @@ def _summary_panel(summary: LedgerSummary) -> Panel:
     header = Table.grid(padding=(0, 4))
     for _ in range(3):
         header.add_column(justify="center")
-    header.add_row("CARBON SAVED", "COST SAVED", "TRACKED")
+    header.add_row("EST. CARBON DIFFERENCE", "EST. COST DIFFERENCE", "TRACKED")
     carbon = savings_text(summary.total_co2_saved_kg, summary.co2_saved_pct, summary.n_carbon_compared, "kg")
     cost = savings_text(summary.total_cost_saved_usd, summary.cost_saved_pct, summary.n_cost_compared, "USD")
     header.add_row(
@@ -85,7 +85,7 @@ def _checkpoint_panel(runs: list[RunRecord]) -> Panel | None:
     tbl.add_row(
         "Expected preemptions",
         f"{expected_preemptions:.1f}",
-        "~1 per 4h of spot runtime",
+        "Assumed 1 per 4h of spot runtime",
     )
     tbl.add_row("")
     tbl.add_row(
@@ -102,22 +102,22 @@ def _checkpoint_panel(runs: list[RunRecord]) -> Panel | None:
 
     co2_preserved = wasted_co2_no_ckpt * (1 - wasted_h_with_ckpt / wasted_h_no_ckpt) if wasted_h_no_ckpt else 0
     tbl.add_row(
-        "[bold]Compute preserved[/bold]",
-        f"[bold green]{saved_h:.1f}h saved[/bold green]",
-        f"[bold green]{co2_preserved:.1f} kg CO2 preserved[/bold green]",
+        "[bold]Modeled reduction[/bold]",
+        f"[bold green]{saved_h:.1f}h less compute[/bold green]",
+        f"[bold green]{co2_preserved:.1f} kg less estimated CO2[/bold green]",
     )
 
-    return Panel(tbl, title="[bold]Checkpoint Resilience Impact[/bold] [dim](projected)[/dim]", border_style="magenta")
+    return Panel(tbl, title="[bold]Illustrative checkpoint scenario[/bold]", border_style="magenta")
 
 
 def _carbon_bars(summary: LedgerSummary) -> Panel:
     if not summary.n_carbon_compared:
-        return Panel("Immediate on-demand baseline comparison unavailable", title="Carbon Comparison")
+        return Panel("On-demand benchmark comparison unavailable", title="Carbon Comparison")
     max_val = max(summary.total_baseline_co2_kg, summary.total_estimated_co2_kg, 0.01)
     lines = [
-        f"Immediate on-demand baseline  {_bar(summary.total_baseline_co2_kg, max_val)}"
+        f"On-demand benchmark  {_bar(summary.total_baseline_co2_kg, max_val)}"
         f"  {summary.total_baseline_co2_kg:.2f} kg",
-        f"Observed runs                 {_bar(summary.total_estimated_co2_kg, max_val)}"
+        f"Execution estimate            {_bar(summary.total_estimated_co2_kg, max_val)}"
         f"  {summary.total_estimated_co2_kg:.2f} kg",
     ]
     return Panel(Text("\n".join(lines)), title="Carbon Comparison", border_style="blue")
@@ -130,7 +130,7 @@ def _regional_savings(runs: list[RunRecord]) -> Table | None:
             by_region.setdefault(run.actual_region or "Placement unavailable", []).append(run)
     if not by_region:
         return None
-    table = Table("Observed placement", "Carbon savings", "Cost savings", title="Savings by placement")
+    table = Table("Observed placement", "Est. carbon difference", "Est. cost difference", title="Estimated differences by placement")
     for region, rows in sorted(by_region.items()):
         s = summarize_runs(rows)
         carbon = savings_text(s.total_co2_saved_kg, s.co2_saved_pct, s.n_carbon_compared, "kg")
@@ -164,6 +164,8 @@ def dashboard_cmd(
         return
 
     console.print()
+    console.print(Text(BENCHMARK_LABEL))
+    console.print(Text(COMPARISON_NOTE))
     console.print(_summary_panel(summary))
     console.print()
 

@@ -7,6 +7,12 @@ from carbonsight_core.tracking import RunLedger
 
 from carbonsight_cli.commands.run import _resolve_db_path
 
+BENCHMARK_LABEL = "Cheapest modeled immediate on-demand benchmark"
+COMPARISON_NOTE = (
+    "Runtime estimates and grid forecast error affect these differences. "
+    "Positive means below the benchmark; negative means above it."
+)
+
 
 def savings_text(saved: float, percent: float | None, count: int, unit: str) -> str:
     if not count:
@@ -28,15 +34,16 @@ def report_cmd(
         return
 
     typer.echo(f"Runs tracked: {s.n_runs} | Observed completed: {s.n_completed}")
-    typer.echo("Immediate on-demand baseline")
+    typer.echo(BENCHMARK_LABEL)
+    typer.echo(COMPARISON_NOTE)
     for label, unit, count, actual, base, saved, pct in (
         ("CO2", "kg", s.n_carbon_compared, s.total_estimated_co2_kg,
          s.total_baseline_co2_kg, s.total_co2_saved_kg, s.co2_saved_pct),
         ("Cost", "USD", s.n_cost_compared, s.total_estimated_cost_usd,
          s.total_baseline_cost_usd, s.total_cost_saved_usd, s.cost_saved_pct),
     ):
-        values = f"{actual:.2f} {unit} observed vs {base:.2f} {unit} baseline | " if count else ""
+        values = f"{actual:.2f} {unit} execution estimate vs {base:.2f} {unit} benchmark | " if count else ""
         typer.echo(
             f"{label} ({count}/{s.n_completed} compared) | "
-            f"{values}Savings {savings_text(saved, pct, count, unit)}"
+            f"{values}Estimated difference {savings_text(saved, pct, count, unit)}"
         )

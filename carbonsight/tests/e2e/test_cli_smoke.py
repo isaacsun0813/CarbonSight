@@ -54,29 +54,7 @@ def test_plan_static_help_marks_command_experimental_and_advisory() -> None:
     assert "never launch or wait" in out
 
 
-def test_advise_parses_yaml() -> None:
-    """Advise with fixture YAML; may fail on missing WattTime but must not crash on parse."""
-    root = Path(__file__).resolve().parents[2]
-    fixture = root / "tests" / "fixtures" / "train_minimal.yaml"
-    if not fixture.exists():
-        return
-    cli_main = root / "apps" / "cli" / "carbonsight_cli" / "main.py"
-    if not cli_main.exists():
-        return
-    env = {**__import__("os").environ, "PYTHONPATH": str(root / "packages" / "core") + ":" + str(root / "apps" / "cli")}
-    result = subprocess.run(
-        [sys.executable, str(cli_main), "advise", "--yaml", str(fixture), "--json"],
-        capture_output=True,
-        text=True,
-        cwd=root,
-        env=env,
-        timeout=15,
-    )
-    assert result.returncode == 0
-
-
-def test_train_script_without_watttime_returns_empty_json() -> None:
-    """train script.py builds YAML and runs advise; no creds -> []."""
+def test_train_script_without_watttime_fails_with_credential_error() -> None:
     root = Path(__file__).resolve().parents[2]
     stub = root.parent / "examples" / "skypilot" / "train_stub.py"
     if not stub.is_file():
@@ -93,8 +71,9 @@ def test_train_script_without_watttime_returns_empty_json() -> None:
         env=env,
         timeout=30,
     )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "[]"
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.strip() == ""
+    assert "WATTTIME_USERNAME" in result.stderr
 
 
 def test_history_report_dashboard_show_coverage_and_negative_savings(tmp_path, monkeypatch):
@@ -149,7 +128,7 @@ def test_history_report_dashboard_show_coverage_and_negative_savings(tmp_path, m
         )
     for command in ("report", "dashboard"):
         output = invoke(command)
-        assert "immediate on-demand baseline" in output
+        assert "cheapest modeled immediate on-demand benchmark" in output
         assert "1/1 compared" in output and "0/1 compared" in output
         assert "-1.00 kg" in output and "-50.0%" in output
     for command in ("history", "dashboard"):
@@ -196,3 +175,147 @@ def test_history_and_report_require_declared_baseline_forecast(tmp_path, monkeyp
     report = runner.invoke(app, ["report", "--db", str(path)])
     assert report.exit_code == 0, report.output
     assert "0/1 compared" in report.output and "1/1 compared" in report.output
+
+
+def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path):
+    import os
+    import sqlite3
+    import textwrap
+
+    import yaml
+    from carbonsight_core.estimator.power_model import expected_it_power_w
+    from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION
+    from carbonsight_core.models import JobSpec
+    from carbonsight_core.watttime import LB_TO_KG
+
+    root = Path(__file__).resolve().parents[2]
+    (tmp_path / "sitecustomize.py").write_text(textwrap.dedent('''\
+        import json, os, socket
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+        import httpx
+        from carbonsight_cli.commands import run
+        directory = Path(os.environ["STUB_DIRECTORY"])
+        start = datetime(2026, 1, 1, tzinfo=UTC)
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                value = start + timedelta(hours=int((directory / "launch.json").exists()))
+                return value.astimezone(tz) if tz else value.replace(tzinfo=None)
+        run.datetime = Clock
+        run.get_spot_placement_scores = lambda *args: {}
+        def request(self, method, url, **kwargs):
+            path = httpx.URL(url).path
+            with (directory / "http.jsonl").open("a") as output:
+                output.write(json.dumps({"path": path}) + "\\n")
+            if str(url) == "https://api.watttime.org/v2/login":
+                payload = {"token": "stub-token"}
+            else:
+                assert str(url).startswith("https://api.watttime.org/v3/"), url
+                assert path in {"/v3/forecast", "/v3/historical"}, path
+                value = 1000 if kwargs["params"]["region"] == "PJM" else 100
+                first = start - timedelta(minutes=5)
+                payload = {
+                    "meta": {"units": "lbs_co2_per_mwh", "generated_at": first.isoformat()},
+                    "data_point_period_seconds": 300,
+                    "data": [{"point_time": (first + timedelta(minutes=5*i)).isoformat(), "value": value}
+                             for i in range(26)],
+                }
+            return httpx.Response(200, json=payload, request=httpx.Request(method, url))
+        def reject_network(*args, **kwargs):
+            raise AssertionError("Stubbed acceptance test forbids network access")
+        httpx.Client.request = request
+        socket.socket.connect = reject_network
+    '''))
+    sky = tmp_path / "sky"
+    sky.write_text(f"#!{sys.executable}\n" + textwrap.dedent('''\
+        import json, os, sys
+        from datetime import UTC, datetime, timedelta
+        from pathlib import Path
+        import yaml
+        directory = Path(os.environ["STUB_DIRECTORY"])
+        args = sys.argv[1:]
+        with (directory / "sky.jsonl").open("a") as output:
+            output.write(json.dumps(args) + "\\n")
+        if args == ["--version"]:
+            print("SkyPilot STUB: no AWS resources")
+        elif args == ["queue", "--help"]:
+            print("--output [json]")
+        elif args[:2] == ["jobs", "launch"]:
+            task = yaml.safe_load(Path(args[-1]).read_text())
+            (directory / "launch.json").write_text(json.dumps({"args": args, "task": task}))
+            print("STUBBED EXECUTION: no AWS resources created")
+        elif args == ["jobs", "queue", "--all", "--refresh", "--verbose", "--output", "json"]:
+            task = json.loads((directory / "launch.json").read_text())["task"]
+            start = datetime(2026, 1, 1, tzinfo=UTC)
+            print(json.dumps([{"job_id": 1, "status": "SUCCEEDED", "job_name": task["name"],
+                "cloud": "aws", "region": "eu-north-1", "recovery_count": 0,
+                "submitted_at": start.timestamp(), "start_at": start.timestamp(),
+                "end_at": (start + timedelta(hours=1)).timestamp()}]))
+        else:
+            raise AssertionError(args)
+    '''))
+    sky.chmod(0o755)
+    job_path = tmp_path / "job.yaml"
+    job_path.write_text(yaml.safe_dump({
+        "name": "stubbed-acceptance", "duration": "1h",
+        "resources": {"accelerators": "T4:1"}, "run": "echo acceptance",
+    }))
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"regions": [
+        {"provider": "aws", "region_code": region, "wt_regions": [{"wt_region": grid, "weight": 1}]}
+        for region, grid in (("us-east-1", "PJM"), ("eu-north-1", "SE"))
+    ]}))
+    db = tmp_path / "runs.db"
+    env = {**os.environ, "STUB_DIRECTORY": str(tmp_path),
+           "WATTTIME_USERNAME": "stub", "WATTTIME_PASSWORD": "stub",
+           "PYTHONPATH": os.pathsep.join(map(str, (tmp_path, root / "packages/core", root / "apps/cli"))),
+           "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"], "COLUMNS": "240", "NO_COLOR": "1"}
+
+    def invoke(*args):
+        result = subprocess.run(
+            [sys.executable, "-m", "carbonsight_cli.main", *args], cwd=tmp_path,
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        (tmp_path / f"{args[0]}.txt").write_text(result.stdout + result.stderr)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
+
+    output = invoke("run", str(job_path), "--registry", str(registry), "--db", str(db),
+                    "--skip-preflight", "--static-pricing", "--yes")
+    assert "STUBBED EXECUTION: no AWS resources created" in output
+    with sqlite3.connect(db) as connection:
+        connection.row_factory = sqlite3.Row
+        [row] = connection.execute("SELECT * FROM runs").fetchall()
+    assert row["status"] == "completed"
+    assert (row["baseline_region"], row["cloud_region"], row["actual_region"]) == (
+        "us-east-1", "eu-north-1", "eu-north-1",
+    )
+    assert row["baseline_cost_usd"] == pytest.approx(.53)
+    assert row["estimated_cost_usd"] == pytest.approx(.53 * 1.15 * SPOT_PRICE_FRACTION)
+    assert row["actual_duration_hours"] == 1
+    assert row["actual_cost_usd"] == pytest.approx(.53 * 1.15 * SPOT_PRICE_FRACTION)
+    power = expected_it_power_w(JobSpec.model_validate(json.loads(row["job_spec_json"])))
+    baseline_carbon = power / 1e6 * 1000 * LB_TO_KG
+    actual_carbon = power / 1e6 * 100 * LB_TO_KG
+    assert row["baseline_co2_kg"] == pytest.approx(baseline_carbon)
+    assert row["actual_co2_kg"] == pytest.approx(actual_carbon)
+    launch = json.loads((tmp_path / "launch.json").read_text())
+    assert launch["task"]["resources"]["ordered"] == [
+        {"infra": "aws/eu-north-1"}, {"infra": "aws/us-east-1"},
+    ]
+    assert "duration" not in launch["task"] and "carbonsight" not in launch["task"]
+    assert launch["task"]["name"] == f"cs-{row['run_id']}"
+    assert launch["task"]["resources"]["use_spot"] is True
+    assert "Auto-enabling --managed" in output
+    history = invoke("history", "--db", str(db))
+    report = invoke("report", "--db", str(db))
+    assert "Carbon compared: 1 | Cost compared: 1" in history
+    assert row["run_id"] in history and "completed" in history
+    assert "CO2 (1/1 compared)" in report and "Cost (1/1 compared)" in report
+    assert "Cheapest modeled immediate on-demand benchmark" in report
+    assert "Estimated difference" in report and "grid forecast error" in report
+    assert f"{baseline_carbon - actual_carbon:+.2f} kg" in report
+    assert f"{.53 - .53 * 1.15 * SPOT_PRICE_FRACTION:+.2f} USD" in report
+    requests = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
+    assert {request["path"] for request in requests} == {"/v2/login", "/v3/forecast", "/v3/historical"}
