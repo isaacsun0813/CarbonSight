@@ -1,5 +1,6 @@
 """Unit tests for EnabledRegionsProvider and ranking skip hook."""
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -119,3 +120,122 @@ def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, r
     assert offering.check_instance_offering.call_count == (1 if rejected_by in {"account", "quota"} else 2)
     assert mock_estimate.call_count == (2 if rejected_by == "estimate" else 1)
     assert quota.check_gpu_quota.call_args.kwargs["use_spot"] is True
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mapped", [False, True])
+def test_immediate_baseline_freezes_cheapest_offer_before_forecasts(reverse, mapped):
+    regions = {
+        "us-east-1": [("GAP", 1.0)] if mapped else [],
+        "us-west-2": [("CLEAN", 1.0)],
+        "eu-north-1": [("CLEAN", 1.0)],
+    }
+    items = list(regions.items())
+    if reverse:
+        items.reverse()
+    registry = Registry()
+    registry._regions = {
+        ("aws", code): CloudRegionEntry(provider="aws", region_code=code, display_name=code, wt_regions=grids)
+        for code, grids in items
+    }
+    forecast = MagicMock(side_effect=lambda region, **kwargs: {
+        "units": "lbs_co2_per_mwh", "data_point_period_seconds": 3600,
+        "meta": {"generated_at": "2026-01-01T00:00:00Z"},
+        "data": [{"point_time": "2026-01-01T00:00:00Z", "value": 1}] if region == "CLEAN" else [],
+    })
+    svc = AwsRegionRankingService(registry, SimpleNamespace(get_forecast=forecast))
+    job = JobSpec(gpu_type="T4", duration_hours=1)
+    baseline = svc.immediate_on_demand_baseline(job, datetime(2026, 1, 1, tzinfo=UTC))
+    assert baseline.region == "us-east-1"
+    assert baseline.hourly_usd == pytest.approx(0.53)
+    assert baseline.price_source == "cost:static_ondemand"
+    assert baseline.co2_kg is baseline.forecast_source is None
+    assert baseline.decision_utc == datetime(2026, 1, 1, tzinfo=UTC)
+    assert baseline.mode == "on_demand"
+    assert baseline.cost_usd == pytest.approx(.53)
+    assert [call.args[0] for call in forecast.call_args_list] == (["GAP"] if mapped else [])
+
+
+@pytest.mark.parametrize("forecast", [
+    {"meta": {"units": "lbs_co2_per_mwh", "generated_at": "2026-01-01T00:00:01Z"},
+     "data_point_period_seconds": 3600,
+     "data": [{"point_time": "2026-01-01T00:00:00Z", "value": 250}]},
+    None,
+    {"units": "lbs_co2_per_mwh", "data": [None]},
+    {"units": "lbs_co2_per_mwh", "meta": "invalid", "data": []},
+    {"data": [{"units": "lbs_co2_per_mwh"}, {}]},
+])
+def test_invalid_baseline_forecast_preserves_price_and_region(forecast):
+    registry = Registry()
+    registry._regions = {("aws", "us-east-1"): CloudRegionEntry(
+        provider="aws", region_code="us-east-1", display_name="US East", wt_regions=[("GRID", 1.0)],
+    )}
+    service = AwsRegionRankingService(registry, SimpleNamespace(get_forecast=lambda *a, **k: forecast))
+    baseline = service.immediate_on_demand_baseline(
+        JobSpec(gpu_type="T4", duration_hours=1), datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    assert (baseline.region, baseline.cost_usd) == ("us-east-1", pytest.approx(0.53))
+    assert baseline.forecast is baseline.forecast_source is baseline.co2_kg is None
+
+
+def test_immediate_baseline_respects_pins_account_quota_and_offering():
+    registry = Registry()
+    registry._regions = {
+        ("aws", code): CloudRegionEntry(provider="aws", region_code=code, display_name=code)
+        for code in ("us-east-1", "us-east-2", "us-west-2", "eu-north-1")
+    }
+    enabled = SimpleNamespace(enabled_region_codes=lambda: frozenset({"us-east-2", "us-west-2", "eu-north-1"}))
+    quota = MagicMock(side_effect=lambda region, count, *, gpu_type, use_spot: SimpleNamespace(
+        allowed=use_spot or region != "us-east-2", reason="quota",
+    ))
+    offering = MagicMock(side_effect=lambda region, gpu: SimpleNamespace(
+        available=region != "us-west-2", reason="offering",
+    ))
+    svc = AwsRegionRankingService(
+        registry, object(), enabled_regions_provider=enabled,
+        quota_checker=SimpleNamespace(check_gpu_quota=quota),
+        availability_checker=SimpleNamespace(check_instance_offering=offering),
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    job = JobSpec(gpu_type="T4", duration_hours=1)
+    assert svc.immediate_on_demand_baseline(job, now).region == "eu-north-1"
+    assert {call.args[0] for call in quota.call_args_list} == {"us-east-2", "us-west-2", "eu-north-1"}
+    assert all(call.args[1] == 4 and call.kwargs == {"gpu_type": "T4", "use_spot": False}
+               for call in quota.call_args_list)
+    for region in ("us-east-1", "us-east-2", "us-west-2"):
+        assert svc.immediate_on_demand_baseline(job, now, region_pin=region).region is None
+    assert svc.immediate_on_demand_baseline(job, now, region_pin="eu-north-1").region == "eu-north-1"
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"instance_type": "g4dn.2xlarge"}), now).region is None
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"cpu_count": 8}), now).region is None
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"gpu_type": "L4"}), now).region is None
+
+
+@pytest.mark.parametrize(
+    ("job", "quota_limit", "required_vcpus", "eligible", "baseline_priced"),
+    [
+        (JobSpec(gpu_type="V100"), 8, 8, True, True),
+        (JobSpec(gpu_type="H100", gpu_count=8, instance_type="p5.48xlarge"), 100, 192, False, False),
+        (JobSpec(gpu_type="V100", instance_type="p3.16xlarge", gpu_count=8), 8, 64, False, False),
+        (JobSpec(gpu_type="T4", cpu_count=8), 0, 8, False, False),
+        (JobSpec(gpu_type="T4", cpu_count=8), 8, 8, True, False),
+    ],
+)
+def test_quota_checks_launch_shape_independently_of_pricing(
+    job, quota_limit, required_vcpus, eligible, baseline_priced,
+):
+    registry = Registry()
+    registry._regions = {("aws", "us-east-1"): CloudRegionEntry(
+        provider="aws", region_code="us-east-1", display_name="US East", wt_regions=[("GRID", 1.0)],
+    )}
+    quota = MagicMock(side_effect=lambda region, vcpus, **kwargs: SimpleNamespace(
+        allowed=vcpus <= quota_limit, reason="quota exhausted",
+    ))
+    wt = MagicMock()
+    wt.get_forecast.return_value = {"data": []}
+    service = AwsRegionRankingService(registry, wt, quota_checker=SimpleNamespace(check_gpu_quota=quota))
+
+    assert bool(service.collect_estimates(job)) is eligible
+    baseline = service.immediate_on_demand_baseline(job, datetime(2026, 1, 1, tzinfo=UTC))
+    assert (baseline.region == "us-east-1") is baseline_priced
+    assert quota.call_args_list
+    assert {call.args for call in quota.call_args_list} == {("us-east-1", required_vcpus)}

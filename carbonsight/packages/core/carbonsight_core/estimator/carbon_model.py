@@ -4,8 +4,11 @@ Design: CO2_kg = (E_IT_MWh * MOER_lb_per_MWh) * 0.45359237; support mixture mapp
 Cooling and other facility overhead are excluded.
 """
 
+import json
 import random
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from math import ceil, isclose, isfinite
 from typing import Any
 
 from carbonsight_core.estimator.power_model import (
@@ -15,21 +18,30 @@ from carbonsight_core.estimator.power_model import (
 )
 from carbonsight_core.estimator.pricing import estimate_cost_usd, estimate_job_cost
 from carbonsight_core.models import ActualRunResult, EstimateResult, JobSpec
-from carbonsight_core.watttime import SUPPORTED_MOER_UNIT, WattTimeClient, WattTimeError
+from carbonsight_core.watttime import (
+    LB_TO_KG,
+    MAX_FORECAST_HOURS,
+    SUPPORTED_MOER_UNIT,
+    WattTimeClient,
+    WattTimeError,
+    assert_moer_units,
+)
 
-LB_TO_KG = 0.45359237
 MONTE_CARLO_SAMPLES = 1000
+MOER_PERIOD_SECONDS = 300
 
 
-def _it_mwh(p_it_w: float, duration_hours: float) -> float:
+def it_mwh(p_it_w: float, duration_hours: float) -> float:
     """IT energy in MWh; cooling and other facility overhead are excluded."""
     return p_it_w * duration_hours / 1_000_000.0
 
 
-def _time_weighted_moer(
+def time_weighted_moer(
     points: list[dict[str, Any]],
     actual_start: datetime,
     actual_end: datetime,
+    *,
+    period_seconds: float | None = None,
 ) -> float:
     """Compute time-weighted average MOER (lb/MWh) over [actual_start, actual_end].
 
@@ -37,39 +49,64 @@ def _time_weighted_moer(
     timestamp. The first and last intervals are clipped to actual_start/actual_end.
     If only one point, its value is used directly.
     """
-    if len(points) == 1:
+    if period_seconds is None and len(points) == 1:
         return float(points[0]["value"])
-
     total_seconds = (actual_end - actual_start).total_seconds()
-    sorted_points = sorted(points, key=lambda p: p["point_time"])
+    if period_seconds is not None and (not isfinite(period_seconds) or period_seconds <= 0):
+        raise ValueError("invalid MOER sample period")
 
-    def _parse_utc(ts: str) -> datetime:
-        dt = datetime.fromisoformat(ts)
+    def point_time(point: dict[str, Any]) -> datetime:
+        dt = datetime.fromisoformat(point["point_time"])
         return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
-    weighted_sum = 0.0
-    for i, p in enumerate(sorted_points):
-        t_i = _parse_utc(p["point_time"])
-        t_next = (
-            _parse_utc(sorted_points[i + 1]["point_time"])
-            if i + 1 < len(sorted_points)
-            else actual_end
-        )
-        interval_start = max(t_i, actual_start)
-        interval_end = min(t_next, actual_end)
-        overlap = max(0.0, (interval_end - interval_start).total_seconds())
-        weighted_sum += float(p["value"]) * overlap
-
+    samples = sorted((point_time(p), float(p["value"])) for p in points)
+    weighted_sum = covered = 0.0
+    for index, (time, value) in enumerate(samples):
+        next_time = samples[index + 1][0] if index + 1 < len(samples) else actual_end
+        if period_seconds is not None:
+            next_time = min(next_time, time + timedelta(seconds=period_seconds))
+        overlap = (min(next_time, actual_end) - max(time, actual_start)).total_seconds()
+        if overlap > 0:
+            if period_seconds is not None and not isfinite(value):
+                raise ValueError("invalid MOER sample")
+            weighted_sum += value * overlap
+            covered += overlap
+    if period_seconds is not None and not isclose(covered, total_seconds, rel_tol=0, abs_tol=1e-6):
+        raise ValueError("incomplete MOER coverage")
     return weighted_sum / total_seconds
 
 
-def time_weighted_moer(
-    points: list[dict[str, Any]],
-    actual_start: datetime,
-    actual_end: datetime,
+def _weighted_window_moer(
+    mappings: list[tuple[str, float]],
+    load: Callable[[str], tuple[list[dict[str, Any]], float | None]],
+    start: datetime,
+    end: datetime,
+    *,
+    strict: bool,
 ) -> float:
-    """Public alias for time-weighted average MOER over a window (lb/MWh)."""
-    return _time_weighted_moer(points, actual_start, actual_end)
+    if strict and (
+        any(not isfinite(weight) or weight < 0 for _, weight in mappings)
+        or not isclose(sum(weight for _, weight in mappings), 1.0)
+    ):
+        raise ValueError("missing or invalid WattTime mapping")
+    total = 0.0
+    for region, weight in mappings:
+        if strict and weight == 0:
+            continue
+        points, period = load(region)
+        if not points:
+            raise ValueError(f"no MOER data for {region}")
+        total += weight * time_weighted_moer(points, start, end, period_seconds=period)
+    return total
+
+
+def _forecast_issuance(value: object, decision: datetime) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("missing forecast issuance time")
+    issued = datetime.fromisoformat(value)
+    if issued.tzinfo is None or issued > decision:
+        raise ValueError("forecast issuance is unverified or after decision time")
+    return issued
 
 
 class JobCarbonEstimator:
@@ -84,7 +121,7 @@ class JobCarbonEstimator:
     def sample_energy_mwh(job: JobSpec, rng: random.Random | None = None) -> list[float]:
         rng = rng or random.Random()
         return [
-            _it_mwh(sample_power_params(job, rng).p_it_w, job.duration_hours)
+            it_mwh(sample_power_params(job, rng).p_it_w, job.duration_hours)
             for _ in range(MONTE_CARLO_SAMPLES)
         ]
 
@@ -144,7 +181,9 @@ class JobCarbonEstimator:
             energy_samples_mwh = self.sample_energy_mwh(job, rng)
         if not energy_samples_mwh:
             raise ValueError("energy_samples_mwh must not be empty")
-        samples_kg = sorted(energy * moer_lb * LB_TO_KG for energy in energy_samples_mwh)
+        samples_kg = sorted(
+            WattTimeClient.moer_lb_per_mwh_to_kg_co2(moer_lb, energy) for energy in energy_samples_mwh
+        )
         n = len(samples_kg)
         mean_kg = sum(samples_kg) / n
         p10 = samples_kg[int(0.10 * n)]
@@ -165,6 +204,61 @@ class JobCarbonEstimator:
             mapping_confidence=mapping_confidence,
             notes=list(cost.notes) + gpu_power_notes(job) + ([] if job.has_duration_estimate else ["estimate:one_hour_comparison; runtime unknown"]),
         )
+
+    def capture_forecast(
+        self, mappings: list[tuple[str, float]], start: datetime, end: datetime,
+    ) -> str:
+        hours = (end - start).total_seconds() / 3600
+        if hours <= 0:
+            raise ValueError("forecast window must be positive")
+        grids = []
+        for region, weight in mappings:
+            if not isfinite(weight) or weight < 0:
+                raise ValueError("invalid WattTime mapping weight")
+            if weight == 0:
+                continue
+            data = self._watt_time.get_forecast(region, horizon_hours=min(ceil(hours) + 1, MAX_FORECAST_HOURS))
+            assert_moer_units(data)
+            meta = data.get("meta") or {}
+            issued = _forecast_issuance(meta.get("generated_at", data.get("generated_at")), start)
+            points = data.get("data") or []
+            period = data.get(
+                "data_point_period_seconds", meta.get("data_point_period_seconds", MOER_PERIOD_SECONDS),
+            )
+            if not points or not isfinite(float(period)) or float(period) <= 0:
+                raise ValueError("missing forecast points or invalid sample period")
+            samples = []
+            for point in points:
+                point_time = datetime.fromisoformat(point["point_time"])
+                value = float(point["value"])
+                if point_time.tzinfo is None or not isfinite(value):
+                    raise ValueError("invalid forecast sample")
+                samples.append({"point_time": point_time.isoformat(), "value": value})
+            grids.append((region, weight, float(period), samples, issued.isoformat()))
+        if not isclose(sum(weight for _, weight, *_ in grids), 1.0):
+            raise ValueError("missing or invalid WattTime mapping")
+        return json.dumps(grids)
+
+    @staticmethod
+    def forecast_window_carbon(job: JobSpec, forecast: str, start: datetime, end: datetime) -> float:
+        hours = (end - start).total_seconds() / 3600
+        if hours <= 0:
+            raise ValueError("forecast window must be positive")
+        mappings = []
+        points_by_grid = {}
+        for grid in json.loads(forecast):
+            if not isinstance(grid, list) or len(grid) != 5:
+                raise ValueError("forecast snapshot is missing grid or issuance data")
+            region, weight, period, points, issued = grid
+            _forecast_issuance(issued, start)
+            if not isinstance(region, str) or not region or region in points_by_grid:
+                raise ValueError("missing or duplicate forecast grid")
+            if any(datetime.fromisoformat(point["point_time"]).tzinfo is None for point in points):
+                raise ValueError("forecast sample timestamp lacks a timezone")
+            mappings.append((region, weight))
+            points_by_grid[region] = (points, float(period))
+        moer = _weighted_window_moer(mappings, points_by_grid.__getitem__, start, end, strict=True)
+        return WattTimeClient.moer_lb_per_mwh_to_kg_co2(moer, it_mwh(expected_it_power_w(job), hours))
 
     def compute_actual_run(
         self,
@@ -191,7 +285,7 @@ class JobCarbonEstimator:
         if historical_moer_override is not None:
             if not historical_moer_override:
                 raise ValueError("historical_moer_override must not be empty")
-            avg_moer_lb = _time_weighted_moer(historical_moer_override, actual_start, actual_end)
+            avg_moer_lb = time_weighted_moer(historical_moer_override, actual_start, actual_end)
         else:
             avg_moer_lb = 0.0
             for region, weight in watttime_regions:
@@ -201,9 +295,9 @@ class JobCarbonEstimator:
                         f"No historical MOER data returned for region {region!r} "
                         f"between {actual_start.isoformat()} and {actual_end.isoformat()}"
                     )
-                avg_moer_lb += weight * _time_weighted_moer(points, actual_start, actual_end)
+                avg_moer_lb += weight * time_weighted_moer(points, actual_start, actual_end)
 
-        expected_it_mwh = _it_mwh(expected_it_power_w(job), actual_duration_hours)
+        expected_it_mwh = it_mwh(expected_it_power_w(job), actual_duration_hours)
         actual_co2_kg = expected_it_mwh * avg_moer_lb * LB_TO_KG
         actual_cost_usd = estimate_cost_usd(job.gpu_type, job.gpu_count, actual_duration_hours, cloud_region)
 

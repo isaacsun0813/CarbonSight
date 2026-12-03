@@ -29,7 +29,10 @@ from carbonsight_core.checkpoint import (
 )
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
-from carbonsight_core.cloud.aws.gpu_catalog import aws_instance_type_for_gpu
+from carbonsight_core.cloud.aws.gpu_catalog import (
+    aws_instance_type_for_gpu,
+    aws_job_estimate_unavailable,
+)
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
 from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.cloud.aws.spot_advisor import SpotAdvisorError, fetch_advisor_bands
@@ -85,16 +88,18 @@ BASELINE_REGION = "us-east-1"
 MAX_ORDINARY_SPOT_REGIONS = 5
 
 
-def _echo_dynamic_plan(dyn, *, title: str = "Dynamic plan (advisory simulation)") -> None:
+def _echo_dynamic_plan(
+    dyn, *, title: str = "Dynamic plan (advisory simulation)", show_totals: bool = True,
+) -> None:
     """Print concise dynamic plan trajectory using deterministic expected IT power."""
     typer.echo(f"\n{title}:")
-    typer.echo(
-        f"  Deadline met: {dyn.deadline_met}  "
-        f"Cost: ${dyn.total_cost_usd:.2f}  "
-        f"IT carbon (planner): {dyn.total_carbon_kg:.2f}kg"
-    )
-    if not dyn.carbon_budget_met:
-        typer.echo("  Carbon budget exceeded")
+    typer.echo(f"  Deadline met: {dyn.deadline_met}")
+    if show_totals:
+        typer.echo(
+            f"  Cost: ${dyn.total_cost_usd:.2f}  IT carbon (planner): {dyn.total_carbon_kg:.2f}kg"
+        )
+        if not dyn.carbon_budget_met:
+            typer.echo("  Carbon budget exceeded")
     if dyn.initial_launch:
         typer.echo(
             f"  Initial launch: {dyn.initial_launch.region} "
@@ -738,8 +743,12 @@ def _execute_dynamic_run(
         spot_regions=spot_regions,
     )
     result = dyn.finalize(outcome.state)
-    _echo_dynamic_plan(result, title="Dynamic run (events; planner IT carbon is deterministic)")
-    _echo_actual_segments(job, watt_time, region_inputs, outcome.segments)
+    modeled = aws_job_estimate_unavailable(job) is None
+    _echo_dynamic_plan(
+        result, title="Dynamic run (events; planner IT carbon is deterministic)", show_totals=modeled,
+    )
+    if modeled:
+        _echo_actual_segments(job, watt_time, region_inputs, outcome.segments)
 
     if outcome.handle is not None:
         name = outcome.handle.cluster_name
@@ -914,7 +923,8 @@ def _pick_region_with_dynamic_plan(
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,
     )
-    _echo_dynamic_plan(dyn)
+    modeled = aws_job_estimate_unavailable(job) is None
+    _echo_dynamic_plan(dyn, show_totals=modeled)
     if not dyn.deadline_met or dyn.initial_launch is None:
         typer.echo("Dynamic plan: no feasible launch before finish-by.", err=True)
         raise typer.Exit(1)
@@ -937,9 +947,10 @@ def _pick_region_with_dynamic_plan(
     typer.echo(
         f"\nChosen (dynamic): aws/{region}  "
         f"mode={dyn.initial_launch.mode.value}  "
-        f"finish-by={effective_finish_by.isoformat()}  "
-        f"planner IT CO2={dyn.total_carbon_kg:.2f}kg  "
-        f"ranking IT CO2 mean={best.expected_co2_kg_mean:.2f}kg"
+        f"finish-by={effective_finish_by.isoformat()}" + (
+            f"  planner IT CO2={dyn.total_carbon_kg:.2f}kg  "
+            f"ranking IT CO2 mean={best.expected_co2_kg_mean:.2f}kg" if modeled else ""
+        )
     )
     return region, use_spot, best, dyn
 
@@ -949,6 +960,7 @@ def _pick_static_region(
     max_cost_premium: float,
     *,
     preferred_region: str | None = None,
+    show_totals: bool = True,
 ) -> tuple[str, str, EstimateResult]:
     best = next((row for row in estimates if row.cloud_region == preferred_region), None)
     if best is None:
@@ -957,10 +969,11 @@ def _pick_static_region(
         typer.echo("No region selected.", err=True)
         raise typer.Exit(1)
     typer.echo(
-        f"\nChosen: {best.cloud}/{best.cloud_region}  "
-        f"IT CO2 mean (ranking)={best.expected_co2_kg_mean:.2f}kg  "
-        f"Cost=${best.expected_cost_usd:.2f}  "
-        f"Confidence={best.mapping_confidence:.2f}"
+        f"\nChosen: {best.cloud}/{best.cloud_region}" + (
+            f"  IT CO2 mean (ranking)={best.expected_co2_kg_mean:.2f}kg  "
+            f"Cost=${best.expected_cost_usd:.2f}  Confidence={best.mapping_confidence:.2f}"
+            if show_totals else ""
+        )
     )
     return best.cloud, best.cloud_region, best
 
@@ -1066,9 +1079,9 @@ class _LaunchContext:
     advisor_bands: dict[str, int] | None = None
     plan_constraints: PlanConstraints | None = None
     region_inputs: list[RegionPlanInput] | None = None
+    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     spot_instance_type: str = ""
     ordinary_spot_regions: list[str] = field(default_factory=list)
-    rec: RunRecord | None = None
     ckpt_patch: CheckpointYamlPatch | None = None
     patched: str = ""
     sky_cwd: Path | None = None
@@ -1211,6 +1224,12 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 def _select_region(ctx: _LaunchContext) -> None:
     """Pick the launch region (dynamic plan with a deadline, else static ranking)."""
     options = ctx.options
+    unavailable = aws_job_estimate_unavailable(ctx.job)
+    if unavailable:
+        typer.echo(f"Job cost and carbon totals unavailable: {unavailable}.", err=True)
+        if ctx.effective_carbon_budget is not None:
+            typer.echo("Cannot enforce a carbon budget for this resource shape.", err=True)
+            raise typer.Exit(1)
     if ctx.effective_finish_by is not None:
         _echo_finish_by_source(ctx.effective_finish_by, options.finish_by)
         plan_constraints, region_inputs = _build_dynamic_plan_inputs(
@@ -1237,7 +1256,7 @@ def _select_region(ctx: _LaunchContext) -> None:
             options.dry_run or options.no_exec or options.validate_sky or options.sky_smoke
         )
         prober: Prober | None = None
-        if launching and options.use_spot and options.probe_before_plan:
+        if launching and not unavailable and options.use_spot and options.probe_before_plan:
             prober = _make_prober(ctx.config, ctx.job.gpu_type, ctx.spot_instance_type)
         if prober is not None:
             _probe_before_plan(
@@ -1272,17 +1291,21 @@ def _select_region(ctx: _LaunchContext) -> None:
             ctx.estimates,
             options.max_cost_premium,
             preferred_region=next(iter(ctx.ordinary_spot_regions), None),
+            show_totals=unavailable is None,
         )
         ctx.cloud = cloud
         ctx.region = region
         ctx.best = best
-        _maybe_echo_carbon_schedule(
-            ctx.registry, ctx.watt_time, ctx.job, region, options.max_delay
-        )
+        if not unavailable:
+            _maybe_echo_carbon_schedule(
+                ctx.registry, ctx.watt_time, ctx.job, region, options.max_delay
+            )
 
 
 def _record_run(ctx: _LaunchContext) -> None:
     """Record the pre-launch estimate in the run ledger (before any launch mode)."""
+    if aws_job_estimate_unavailable(ctx.job):
+        return
     if not ctx.job.has_duration_estimate:
         typer.echo("Runtime unknown: skipping job-total ledger estimates.", err=True)
         return
@@ -1299,7 +1322,7 @@ def _record_run(ctx: _LaunchContext) -> None:
     baseline_co2 = baseline_est.expected_co2_kg_mean if baseline_est else best.expected_co2_kg_mean
 
     rec = RunRecord(
-        run_id=uuid.uuid4().hex[:12],
+        run_id=ctx.run_id,
         created_utc=datetime.now(UTC),
         cloud_region=ctx.region,
         gpu_type=job.gpu_type,
@@ -1313,7 +1336,6 @@ def _record_run(ctx: _LaunchContext) -> None:
         baseline_cost_usd=baseline_cost,
     )
     RunLedger(ctx.db_path).record(rec)
-    ctx.rec = rec
 
 
 def _build_checkpoint_patch(ctx: _LaunchContext) -> None:
@@ -1380,13 +1402,11 @@ def _ordered_spot_regions(
 def _execute_deadline_launch(ctx: _LaunchContext) -> None:
     """Deadline path: monitored event loop (launch, poll, relaunch after preemption)."""
     options = ctx.options
-    rec = ctx.rec
-    assert rec is not None  # set by _record_run
     assert ctx.plan_constraints is not None and ctx.region_inputs is not None
     runner = SkyRunner(
         ctx._patched_yaml_for_launch,
         cwd=ctx.sky_cwd,
-        run_id=rec.run_id,
+        run_id=ctx.run_id,
         yes=options.yes,
     )
     observation_store: SpotObservationStore | None = None
@@ -1410,7 +1430,7 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> None:
                         instance_type=ctx.spot_instance_type,
                         available=obs.available,
                         source=obs.source,
-                        run_id=rec.run_id,
+                        run_id=ctx.run_id,
                         advisor_band=(ctx.advisor_bands or {}).get(obs_region),
                     )
                 )
@@ -1516,6 +1536,9 @@ def _dispatch_launch(ctx: _LaunchContext) -> None:
 
     if len(ordered_regions) > 1:
         typer.echo("Actual IT CO₂ estimate unavailable: SkyPilot launch region is unknown.")
+        return
+
+    if aws_job_estimate_unavailable(ctx.job):
         return
 
     end_time = datetime.now(UTC)

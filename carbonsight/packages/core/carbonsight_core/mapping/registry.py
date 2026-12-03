@@ -77,9 +77,11 @@ def mapping_confidence_label(c: float) -> str:
 def is_plannable_aws_region(
     entry: CloudRegionEntry,
     allowed_codes: frozenset[str] | None = None,
+    *,
+    require_mapping: bool = True,
 ) -> bool:
-    """AWS region with WattTime mapping, optionally restricted to ``allowed_codes``."""
-    if entry.provider.lower() != "aws" or not entry.wt_regions:
+    """Check AWS eligibility, with a WattTime mapping required by default."""
+    if entry.provider.lower() != "aws" or (require_mapping and not entry.wt_regions):
         return False
     if allowed_codes is not None and entry.region_code not in allowed_codes:
         return False

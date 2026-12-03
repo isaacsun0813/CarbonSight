@@ -474,6 +474,14 @@ class DynamicJob:
             state.now_utc,
             self.checkpoint,
         )
+        if self.job.gpu_count == 0 and not safety_net_triggered(state, self.constraints):
+            spot = [
+                candidate for candidate in candidates if candidate.mode is JobMode.SPOT
+                and (spot_regions is None or candidate.region in spot_regions)
+            ]
+            eligible = spot or [candidate for candidate in candidates if candidate.mode is JobMode.ON_DEMAND]
+            chosen = min(eligible, key=lambda candidate: (candidate.carbon_rate_kg_per_hr, candidate.region), default=None)
+            return SchedulerDecision(chosen, False, 0.0, "placement by forecast carbon for unpriced hardware")
         return pick_next_state(
             state, self.constraints, candidates, c_od_min=self.c_od_min, spot_regions=spot_regions,
         )

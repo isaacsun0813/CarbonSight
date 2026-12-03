@@ -10,12 +10,14 @@ class JobSpec(BaseModel):
     """Specification for an ML job used for carbon and cost estimation."""
 
     gpu_type: str = Field(..., description="e.g. T4, A100, H100")
-    gpu_count: int = Field(1, ge=0)
+    gpu_count: int | float = Field(1, ge=0, allow_inf_nan=False)
     duration_hours: float = Field(1.0, gt=0, allow_inf_nan=False, description="Estimated runtime; omission uses a one-hour comparison")
     gpu_power_limit_w: float | None = Field(
         None, gt=0, allow_inf_nan=False,
         description="Optional maximum board power per GPU in watts; overrides the sourced catalog",
     )
+    num_nodes: int = Field(1, gt=0)
+    instance_type: str | None = None
     cpu_count: int | None = None
     mem_gib: float | None = None
     data_in_gb: float = Field(0.0, ge=0)

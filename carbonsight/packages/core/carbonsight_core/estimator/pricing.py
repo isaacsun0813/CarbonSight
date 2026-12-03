@@ -119,7 +119,7 @@ def _on_demand_per_gpu_hour(gpu_type: str, cloud_region: str) -> tuple[float, li
 
 def estimate_job_cost(
     gpu_type: str,
-    gpu_count: int,
+    gpu_count: int | float,
     duration_hours: float,
     cloud_region: str,
     *,
@@ -149,7 +149,7 @@ def estimate_job_cost(
 
 def _static_spot_job_cost(
     gpu_type: str,
-    gpu_count: int,
+    gpu_count: int | float,
     duration_hours: float,
     cloud_region: str,
 ) -> float:
@@ -160,7 +160,7 @@ def _static_spot_job_cost(
 
 def estimate_cost_usd(
     gpu_type: str,
-    gpu_count: int,
+    gpu_count: int | float,
     duration_hours: float,
     cloud_region: str,
     *,

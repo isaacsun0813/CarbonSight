@@ -13,6 +13,7 @@ import httpx
 from carbonsight_core.config import Config
 
 WATTTIME_BASE = "https://api.watttime.org"
+MAX_FORECAST_HOURS = 72
 SUPPORTED_MOER_UNIT = "lbs_co2_per_mwh"
 LB_TO_KG = 0.45359237
 
@@ -21,6 +22,24 @@ class WattTimeError(Exception):
     """WattTime API or usage error."""
 
     pass
+
+
+def assert_moer_units(data: Any) -> None:
+    if not isinstance(data, dict):
+        raise WattTimeError("Invalid WattTime response: expected an object")
+    points = data.get("data", [])
+    meta = data.get("meta", {})
+    if not isinstance(points, list) or any(not isinstance(point, dict) for point in points):
+        raise WattTimeError("Invalid WattTime response: expected a list of sample objects")
+    if not isinstance(meta, dict):
+        raise WattTimeError("Invalid WattTime response metadata")
+    response_units = [units for units in (data.get("units"), meta.get("units")) if units is not None]
+    if any(units != SUPPORTED_MOER_UNIT for units in response_units):
+        raise WattTimeError(f"Unsupported unit; expected '{SUPPORTED_MOER_UNIT}'. Refusing to compute.")
+    if not response_units and (not points or any(point.get("units") is None for point in points)):
+        raise WattTimeError("Missing 'units' field in WattTime response; cannot verify CO2 unit safety")
+    if any(point.get("units", SUPPORTED_MOER_UNIT) != SUPPORTED_MOER_UNIT for point in points):
+        raise WattTimeError(f"Unsupported MOER sample units; expected '{SUPPORTED_MOER_UNIT}'. Refusing to compute.")
 
 
 class WattTimeClient:
@@ -116,11 +135,11 @@ class WattTimeClient:
                 "GET",
                 "/v3/forecast",
                 c,
-                params={"region": region, "signal_type": signal_type, "horizon_hours": horizon_hours},
+                params={"region": region, "signal_type": signal_type, "horizon_hours": min(horizon_hours, MAX_FORECAST_HOURS)},
             )
             r.raise_for_status()
             data = r.json()
-            self._assert_moer_units(data)
+            assert_moer_units(data)
             return data
 
     def get_historical(
@@ -150,7 +169,7 @@ class WattTimeClient:
             )
             r.raise_for_status()
             data = r.json()
-            self._assert_moer_units(data)
+            assert_moer_units(data)
             return data.get("data", [])
 
     def get_signal_index(
@@ -169,24 +188,6 @@ class WattTimeClient:
             )
             r.raise_for_status()
             return r.json()
-
-    def _assert_moer_units(self, data: dict[str, Any]) -> None:
-        """Fail closed if MOER data does not have supported units for kg CO2."""
-        units: str | None = data.get("units")
-        if units is None:
-            meta = data.get("meta")
-            if isinstance(meta, dict):
-                units = meta.get("units")
-        if units is None and data.get("data"):
-            units = data["data"][0].get("units") if data["data"] else None
-        if units is None:
-            raise WattTimeError(
-                "Missing 'units' field in WattTime response; cannot verify CO2 unit safety"
-            )
-        if units != SUPPORTED_MOER_UNIT:
-            raise WattTimeError(
-                f"Unsupported unit '{units}'; expected '{SUPPORTED_MOER_UNIT}'. Refusing to compute."
-            )
 
     @staticmethod
     def moer_lb_per_mwh_to_kg_co2(lb_per_mwh: float, energy_mwh: float) -> float:
