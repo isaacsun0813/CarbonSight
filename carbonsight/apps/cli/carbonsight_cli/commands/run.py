@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -537,6 +538,33 @@ def _probe_once(prober: Prober, region: str) -> bool | None:
     return result.available
 
 
+@contextmanager
+def _spot_recorder(
+    path: Path, instance_type: str, advisor_bands: Mapping[str, int] | None, run_id: str | None,
+) -> Iterator[Callable[[str, SpotObservation], None]]:
+    with ExitStack() as stack:
+        store = None
+        if instance_type:
+            try:
+                store = stack.enter_context(SpotObservationStore(path))
+            except (sqlite3.Error, OSError) as err:
+                typer.echo(f"Warning: spot history not persisted ({err}).", err=True)
+
+        def record(region: str, obs: SpotObservation) -> None:
+            if store is None:
+                return
+            try:
+                store.add(StoredObservation(
+                    observed_utc=obs.time_utc, region=region, instance_type=instance_type,
+                    available=obs.available, source=obs.source, run_id=run_id,
+                    advisor_band=(advisor_bands or {}).get(region),
+                ))
+            except sqlite3.Error as err:
+                typer.echo(f"Warning: {obs.source} observation not persisted ({err}).", err=True)
+
+        yield record
+
+
 def _probe_before_plan(
     prober: Prober,
     regions: Sequence[str],
@@ -554,36 +582,14 @@ def _probe_before_plan(
     Results are appended to ``history`` (so the advisory simulation and the real loop both see
     them) and saved to the local store with the advisor band, like any other observation.
     """
-    store: SpotObservationStore | None = None
-    try:
-        store = SpotObservationStore(store_path)
-    except (sqlite3.Error, OSError) as err:
-        typer.echo(f"Warning: spot history not persisted ({err}).", err=True)
-    try:
+    with _spot_recorder(store_path, instance_type, advisor_bands, run_id) as record:
         for region in regions:
             available = _probe_once(prober, region)
             if available is None:
                 continue
             obs = SpotObservation(now, available, "probe")
             history.setdefault(region, []).append(obs)
-            if store is not None:
-                try:
-                    store.add(
-                        StoredObservation(
-                            observed_utc=now,
-                            region=region,
-                            instance_type=instance_type,
-                            available=available,
-                            source="probe",
-                            run_id=run_id,
-                            advisor_band=(advisor_bands or {}).get(region),
-                        )
-                    )
-                except sqlite3.Error as err:
-                    typer.echo(f"Warning: probe not persisted ({err}).", err=True)
-    finally:
-        if store is not None:
-            store.close()
+            record(region, obs)
 
 
 def _make_prober(config: Config, gpu_type: str, instance_type: str) -> Prober | None:
@@ -1509,39 +1515,12 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
         run_id=ctx.run_id,
         yes=options.yes,
     )
-    observation_store: SpotObservationStore | None = None
-    try:
-        if ctx.spot_instance_type:
-            try:
-                observation_store = SpotObservationStore(ctx.db_path)
-            except (sqlite3.Error, OSError) as err:
-                typer.echo(
-                    f"Warning: spot history not persisted ({err}).", err=True,
-                )
-
-        def _persist_observation(obs_region: str, obs: SpotObservation) -> None:
-            if observation_store is None:
-                return
-            try:
-                observation_store.add(
-                    StoredObservation(
-                        observed_utc=obs.time_utc,
-                        region=obs_region,
-                        instance_type=ctx.spot_instance_type,
-                        available=obs.available,
-                        source=obs.source,
-                        run_id=ctx.run_id,
-                        advisor_band=(ctx.advisor_bands or {}).get(obs_region),
-                    )
-                )
-            except sqlite3.Error as err:
-                typer.echo(f"Warning: could not persist spot observation ({err}).", err=True)
-
+    with _spot_recorder(ctx.db_path, ctx.spot_instance_type, ctx.advisor_bands, ctx.run_id) as record:
         spot_regions = (
             _ordered_spot_regions(ctx, {region.cloud_region for region in ctx.region_inputs})
             if options.use_spot else None
         )
-        outcome = _execute_dynamic_run(
+        return _execute_dynamic_run(
             ctx.job,
             ctx.plan_constraints,
             ctx.region_inputs,
@@ -1552,14 +1531,10 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
             clock=options.clock or (lambda: datetime.now(UTC)),
             sleep=options.sleep or time.sleep,
             observations=ctx.spot_history,
-            on_observation=_persist_observation,
+            on_observation=record,
             spot_regions=spot_regions,
             advisor_bands=ctx.advisor_bands,
         )
-    finally:
-        if observation_store is not None:
-            observation_store.close()
-    return outcome
 
 
 def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
