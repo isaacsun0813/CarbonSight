@@ -6,11 +6,13 @@ Cooling and other facility overhead are excluded.
 
 import json
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import ceil, isclose, isfinite
 from typing import Any
 
+from carbonsight_core.cloud.aws.gpu_catalog import aws_job_estimate_unavailable
 from carbonsight_core.estimator.power_model import (
     expected_it_power_w,
     gpu_power_notes,
@@ -19,7 +21,9 @@ from carbonsight_core.estimator.power_model import (
 from carbonsight_core.estimator.pricing import estimate_cost_usd, estimate_job_cost
 from carbonsight_core.models import ActualRunResult, EstimateResult, JobSpec
 from carbonsight_core.watttime import (
-    LB_TO_KG,
+    LB_TO_KG as LB_TO_KG,
+)
+from carbonsight_core.watttime import (
     MAX_FORECAST_HOURS,
     SUPPORTED_MOER_UNIT,
     WattTimeClient,
@@ -107,6 +111,36 @@ def _forecast_issuance(value: object, decision: datetime) -> datetime:
     if issued.tzinfo is None or issued > decision:
         raise ValueError("forecast issuance is unverified or after decision time")
     return issued
+
+
+OBSERVED_TASK_WINDOW = "observed task window"
+OBSERVED_EXECUTION_SEGMENTS = "observed execution segments"
+
+
+@dataclass(frozen=True, slots=True)
+class ObservedTotals:
+    duration_hours: float | None = None
+    cost_usd: float | None = None
+    co2_kg: float | None = None
+
+
+ObservedSegment = tuple[str, str, datetime | None, datetime | None]
+
+
+def observed_duration_hours(segments: Sequence[ObservedSegment]) -> float | None:
+    if not segments:
+        return None
+    seconds = 0.0
+    previous_end = None
+    for _, _, start, end in segments:
+        if (
+            start is None or end is None or start.tzinfo is None or end.tzinfo is None
+            or end <= start or (previous_end is not None and start < previous_end)
+        ):
+            return None
+        seconds += (end - start).total_seconds()
+        previous_end = end
+    return seconds / 3600
 
 
 class JobCarbonEstimator:
@@ -260,6 +294,39 @@ class JobCarbonEstimator:
         moer = _weighted_window_moer(mappings, points_by_grid.__getitem__, start, end, strict=True)
         return WattTimeClient.moer_lb_per_mwh_to_kg_co2(moer, it_mwh(expected_it_power_w(job), hours))
 
+    def observed_totals(
+        self,
+        job: JobSpec,
+        mappings_by_region: Mapping[str, list[tuple[str, float]]],
+        segments: Sequence[ObservedSegment],
+    ) -> ObservedTotals:
+        duration = observed_duration_hours(segments)
+        if duration is None:
+            return ObservedTotals()
+
+        if aws_job_estimate_unavailable(job) or any(
+            not region or mode not in {"spot", "on_demand"} for region, mode, _, _ in segments
+        ):
+            return ObservedTotals(duration_hours=duration)
+
+        def total(values: Sequence[float | None]) -> float | None:
+            present = [value for value in values if value is not None]
+            return sum(present) if len(present) == len(values) else None
+
+        results = [
+            self.compute_actual_run(
+                job, "aws", region, mappings_by_region.get(region, []), start, end, 0.0,
+                use_spot=mode == "spot", require_coverage=True,
+            )
+            for region, mode, start, end in segments
+            if start is not None and end is not None
+        ]
+        return ObservedTotals(
+            duration_hours=duration,
+            cost_usd=total([result.actual_cost_usd for result in results]),
+            co2_kg=total([result.actual_co2_kg for result in results]),
+        )
+
     def compute_actual_run(
         self,
         job: JobSpec,
@@ -271,6 +338,8 @@ class JobCarbonEstimator:
         estimated_co2_kg: float,
         *,
         historical_moer_override: list[dict[str, Any]] | None = None,
+        use_spot: bool = False,
+        require_coverage: bool = False,
     ) -> ActualRunResult:
         """Integrate historical MOER over the run window; compare to the pre-run estimate mean."""
         if actual_end <= actual_start:
@@ -280,31 +349,53 @@ class JobCarbonEstimator:
             )
 
         actual_duration_hours = (actual_end - actual_start).total_seconds() / 3600
-        wt = self._watt_time
+        period = MOER_PERIOD_SECONDS if require_coverage else None
 
-        if historical_moer_override is not None:
-            if not historical_moer_override:
-                raise ValueError("historical_moer_override must not be empty")
-            avg_moer_lb = time_weighted_moer(historical_moer_override, actual_start, actual_end)
-        else:
-            avg_moer_lb = 0.0
-            for region, weight in watttime_regions:
-                points = wt.get_historical(region, actual_start, actual_end)
-                if not points:
-                    raise ValueError(
-                        f"No historical MOER data returned for region {region!r} "
-                        f"between {actual_start.isoformat()} and {actual_end.isoformat()}"
-                    )
-                avg_moer_lb += weight * time_weighted_moer(points, actual_start, actual_end)
+        def load(region: str) -> tuple[list[dict[str, Any]], float | None]:
+            query_start = actual_start - timedelta(seconds=period or 0)
+            points = self._watt_time.get_historical(region, query_start, actual_end)
+            if not points:
+                raise ValueError(
+                    f"No historical MOER data returned for region {region!r} "
+                    f"between {actual_start.isoformat()} and {actual_end.isoformat()}"
+                )
+            return points, period
 
-        expected_it_mwh = it_mwh(expected_it_power_w(job), actual_duration_hours)
-        actual_co2_kg = expected_it_mwh * avg_moer_lb * LB_TO_KG
-        actual_cost_usd = estimate_cost_usd(job.gpu_type, job.gpu_count, actual_duration_hours, cloud_region)
+        actual_co2_kg = None
+        try:
+            if historical_moer_override is not None:
+                if not historical_moer_override:
+                    raise ValueError("historical_moer_override must not be empty")
+                if require_coverage:
+                    assert_moer_units({"units": SUPPORTED_MOER_UNIT, "data": historical_moer_override})
+                avg_moer_lb = time_weighted_moer(
+                    historical_moer_override, actual_start, actual_end, period_seconds=period,
+                )
+            else:
+                avg_moer_lb = _weighted_window_moer(
+                    watttime_regions, load, actual_start, actual_end, strict=require_coverage,
+                )
+            actual_co2_kg = WattTimeClient.moer_lb_per_mwh_to_kg_co2(
+                avg_moer_lb, it_mwh(expected_it_power_w(job), actual_duration_hours),
+            )
+        except Exception:
+            if not require_coverage:
+                raise
+
+        actual_cost_usd = None
+        try:
+            actual_cost_usd = estimate_cost_usd(
+                job.gpu_type, job.gpu_count, actual_duration_hours, cloud_region, use_spot=use_spot,
+            )
+            if require_coverage and (not isfinite(actual_cost_usd) or actual_cost_usd < 0):
+                actual_cost_usd = None
+        except Exception:
+            if not require_coverage:
+                raise
 
         co2_savings_pct = (
             (estimated_co2_kg - actual_co2_kg) / estimated_co2_kg * 100
-            if estimated_co2_kg > 0
-            else 0.0
+            if actual_co2_kg is not None and estimated_co2_kg > 0 else 0.0
         )
 
         return ActualRunResult(
@@ -357,6 +448,7 @@ def compute_actual_co2(
     estimated_co2_kg: float,
     *,
     historical_moer_override: list[dict[str, Any]] | None = None,
+    use_spot: bool = False,
 ) -> ActualRunResult:
     """Backward-compatible wrapper around :meth:`JobCarbonEstimator.compute_actual_run`."""
     return JobCarbonEstimator(wt).compute_actual_run(
@@ -368,4 +460,5 @@ def compute_actual_co2(
         actual_end,
         estimated_co2_kg,
         historical_moer_override=historical_moer_override,
+        use_spot=use_spot,
     )

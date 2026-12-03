@@ -1,6 +1,7 @@
 """carbonsight run train.yaml [--dry-run] [--no-exec] [--managed] [--max-cost-premium N]"""
 
 import codecs
+import json
 import math
 import os
 import re
@@ -38,7 +39,14 @@ from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.cloud.aws.spot_advisor import SpotAdvisorError, fetch_advisor_bands
 from carbonsight_core.cloud.aws.spot_placement import get_spot_placement_scores
 from carbonsight_core.config import Config
-from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
+from carbonsight_core.estimator.carbon_model import (
+    OBSERVED_EXECUTION_SEGMENTS,
+    OBSERVED_TASK_WINDOW,
+    JobCarbonEstimator,
+    ObservedSegment,
+    ObservedTotals,
+    observed_duration_hours,
+)
 from carbonsight_core.estimator.pricing import estimate_cost_usd
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import EstimateResult, JobSpec
@@ -184,8 +192,8 @@ def launch_skypilot_with_patched_yaml(
     """
     Write YAML to temp file, run sky launch or sky jobs launch. Returns process exit code.
 
-    ``detach`` (``-d``), ``cluster_name`` (``-c``) and ``idle_minutes_to_autostop`` (``-i``)
-    apply to plain ``sky launch`` only; they let a caller submit the job and poll it.
+    ``detach`` returns after submission for either launch command. Cluster names and idle
+    autostop apply to plain ``sky launch``.
     """
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
         f.write(patched_yaml)
@@ -199,9 +207,9 @@ def launch_skypilot_with_patched_yaml(
             cmd.append("--dryrun")
         if down:
             cmd.append("--down")
+        if detach:
+            cmd.append("--detach-run")
         if not managed:
-            if detach:
-                cmd.append("--detach-run")
             if cluster_name:
                 cmd.extend(["--cluster", cluster_name])
             if idle_minutes_to_autostop is not None:
@@ -211,16 +219,17 @@ def launch_skypilot_with_patched_yaml(
         typer.echo(f"Running: {' '.join(cmd)}")
         if output_chunks is None:
             return subprocess.run(cmd, cwd=cwd).returncode
+
+        def emit(text: str) -> None:
+            output_chunks.append(text)
+            typer.echo(text, nl=False)
+
         with subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
             assert process.stdout is not None
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             while chunk := process.stdout.read1(4096):
-                text = decoder.decode(chunk)
-                output_chunks.append(text)
-                typer.echo(text, nl=False)
-            tail = decoder.decode(b"", final=True)
-            output_chunks.append(tail)
-            typer.echo(tail, nl=False)
+                emit(decoder.decode(chunk))
+            emit(decoder.decode(b"", final=True))
             return process.wait()
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -261,13 +270,6 @@ Sleep = Callable[[float], None]
 # Launch-then-terminate probe for one cloud region; injectable for tests.
 Prober = Callable[[str], ProbeResult]
 
-# Job states printed by ``sky queue`` and how the dynamic loop treats them.
-_SKY_JOB_STATES = frozenset({
-    "INIT", "PENDING", "SETTING_UP", "RUNNING",
-    "SUCCEEDED", "FAILED", "FAILED_SETUP", "FAILED_DRIVER", "CANCELLED",
-})
-_SKY_CLUSTER_STATES = frozenset({"UP", "INIT", "STOPPED"})
-
 AUTOSTOP_IDLE_MINUTES = 10
 
 
@@ -278,6 +280,7 @@ class SkyStatus(StrEnum):
     SUCCEEDED = "succeeded"
     PREEMPTED = "preempted"
     FAILED = "failed"
+    CANCELLED = "cancelled"
     UNKNOWN = "unknown"
 
 
@@ -290,28 +293,12 @@ _SKY_JOB_TO_STATUS = {
     "FAILED": SkyStatus.FAILED,
     "FAILED_SETUP": SkyStatus.FAILED,
     "FAILED_DRIVER": SkyStatus.FAILED,
-    "CANCELLED": SkyStatus.FAILED,
+    "FAILED_PRECHECKS": SkyStatus.FAILED,
+    "FAILED_NO_RESOURCE": SkyStatus.FAILED,
+    "FAILED_CONTROLLER": SkyStatus.FAILED,
+    "CANCELLED": SkyStatus.CANCELLED,
+    "PREEMPTED": SkyStatus.PREEMPTED,
 }
-
-
-def parse_sky_queue_job_state(text: str) -> str | None:
-    """First job state token found in ``sky queue <cluster>`` output (one job per cluster)."""
-    for line in text.splitlines():
-        for token in line.split():
-            if token in _SKY_JOB_STATES:
-                return token
-    return None
-
-
-def parse_sky_cluster_status(text: str, cluster_name: str) -> str | None:
-    """Cluster state (UP / INIT / STOPPED) for ``cluster_name`` in ``sky status`` output, else None."""
-    for line in text.splitlines():
-        tokens = line.split()
-        if tokens and tokens[0] == cluster_name:
-            for token in tokens[1:]:
-                if token in _SKY_CLUSTER_STATES:
-                    return token
-    return None
 
 
 def _sky_cluster_absent(text: str, cluster_name: str) -> bool:
@@ -319,13 +306,56 @@ def _sky_cluster_absent(text: str, cluster_name: str) -> bool:
     return bool(absent_messages.intersection(text.splitlines()))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class SkyHandle:
     """One launched SkyPilot cluster."""
 
     cluster_name: str
     region: str
     mode: JobMode
+    job_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkyJobObservation:
+    status: SkyStatus
+    start: datetime | None
+    end: datetime | None
+    submitted_at: datetime | None = None
+
+
+def _validate_task_interval(
+    observation: SkyJobObservation,
+    submitted_at: datetime,
+    observed_at: datetime,
+    known_start: datetime | None = None,
+    *, require_start: bool = True,
+) -> SkyJobObservation:
+    earliest = max(submitted_at, observation.submitted_at or submitted_at)
+    start = observation.start or known_start
+    invalid_start = start is not None and (
+        not earliest <= start <= observed_at or (known_start is not None and start != known_start)
+    )
+    end = observation.end
+    if (
+        invalid_start or end is None or not earliest <= end <= observed_at
+        or (start is not None and end <= start)
+        or observation.status in (SkyStatus.RUNNING, SkyStatus.UNKNOWN)
+    ):
+        end = None
+    status = observation.status
+    if status is SkyStatus.SUCCEEDED and (end is None or (require_start and start is None)):
+        status = SkyStatus.UNKNOWN
+    return SkyJobObservation(status, known_start if invalid_start else start, end, observation.submitted_at)
+
+
+def _sky_job_timestamp(value: object) -> datetime | None:
+    if type(value) not in (int, float) or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 class SkyLaunchUncertainError(Exception):
@@ -345,16 +375,17 @@ class SkyRunner:
         run_id: str,
         yes: bool = False,
         idle_minutes_to_autostop: int = AUTOSTOP_IDLE_MINUTES,
-        run_fn: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-        launch_fn: Callable[..., int] = launch_skypilot_with_patched_yaml,
+        run_fn: Callable[..., subprocess.CompletedProcess] | None = None,
+        launch_fn: Callable[..., int] | None = None,
     ) -> None:
         self._yaml_for_launch = yaml_for_launch
         self._cwd = cwd
         self._run_id = run_id
         self._yes = yes
         self._idle_minutes = idle_minutes_to_autostop
-        self._run_fn = run_fn
-        self._launch_fn = launch_fn
+        self._run_fn = run_fn or subprocess.run
+        self._launch_fn = launch_fn or launch_skypilot_with_patched_yaml
+        self.attempted_handle: SkyHandle | None = None
         self._launches = 0
 
     def launch(self, region: str, mode: JobMode) -> SkyHandle | None:
@@ -366,6 +397,7 @@ class SkyRunner:
         patched = self._yaml_for_launch(region, mode == JobMode.SPOT)
         # Autodown after idle is the safety net if this process dies; teardown() is the normal path.
         output: list[str] = []
+        self.attempted_handle = handle
         code = self._launch_fn(
             patched,
             managed=False,
@@ -386,11 +418,13 @@ class SkyRunner:
                 and aws_codes
                 and aws_codes <= CAPACITY_ERROR_CODES
             ):
-                status = self._run_fn(
-                    ["sky", "status", "--refresh", handle.cluster_name],
-                    capture_output=True,
-                    text=True,
-                )
+                try:
+                    status = self._run_fn(
+                        ["sky", "status", "--refresh", handle.cluster_name],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise SkyLaunchUncertainError(handle) from exc
                 if status.returncode == 0 and _sky_cluster_absent(status.stdout, handle.cluster_name):
                     self._yes = True
                     return None
@@ -399,50 +433,108 @@ class SkyRunner:
         self._yes = True
         return handle
 
-    def poll(self, handle: SkyHandle) -> SkyStatus:
-        """Job state from ``sky queue``; if the cluster is unreachable, tell preemption from a blip."""
-        queue = self._run_fn(
-            ["sky", "queue", handle.cluster_name], capture_output=True, text=True,
+    def job(self, handle: SkyHandle, *, managed: bool = False) -> SkyJobObservation | None:
+        if managed:
+            records = self._json_output(["jobs", "queue", "--all", "--refresh", "--verbose", "--output", "json"])
+            jobs = [
+                row for row in records
+                if isinstance(row, dict) and row.get("job_name") == handle.cluster_name
+            ] if isinstance(records, list) else None
+        else:
+            records = self._json_output(["queue", "--output", "json", handle.cluster_name])
+            jobs = records.get(handle.cluster_name) if isinstance(records, dict) else None
+        if not isinstance(jobs, list) or not all(isinstance(job, dict) for job in jobs):
+            return None
+        if handle.job_id is not None:
+            jobs = [job for job in jobs if job.get("job_id") == handle.job_id]
+        if len(jobs) != 1 or type(jobs[0].get("job_id")) is not int or jobs[0]["job_id"] <= 0:
+            return None
+        job = jobs[0]
+        status = job.get("status")
+        submitted_at = _sky_job_timestamp(job.get("submitted_at"))
+        if not isinstance(status, str) or status not in _SKY_JOB_TO_STATUS or submitted_at is None:
+            return None
+        handle.job_id = job["job_id"]
+        start = (
+            None if status in {"INIT", "PENDING", "SETTING_UP", "FAILED_SETUP"}
+            else _sky_job_timestamp(job.get("start_at"))
         )
-        if queue.returncode == 0:
-            job_state = parse_sky_queue_job_state(queue.stdout)
-            return _SKY_JOB_TO_STATUS.get(job_state, SkyStatus.UNKNOWN)
-        status = self._run_fn(
-            ["sky", "status", "--refresh", handle.cluster_name],
-            capture_output=True,
-            text=True,
-        )
-        if status.returncode != 0:
-            return SkyStatus.UNKNOWN
-        if (
-            _sky_cluster_absent(status.stdout, handle.cluster_name)
-            or parse_sky_cluster_status(status.stdout, handle.cluster_name) == "STOPPED"
-        ):
-            return SkyStatus.PREEMPTED
-        return SkyStatus.UNKNOWN
+        if managed:
+            handle.region = job.get("region") if str(job.get("cloud")).lower() == "aws" else ""
+            if not isinstance(handle.region, str) or handle.region == "-":
+                handle.region = ""
+            if job.get("recovery_count") != 0:
+                start = None
+        end = _sky_job_timestamp(job.get("end_at"))
+        return SkyJobObservation(_SKY_JOB_TO_STATUS[status], start, end, submitted_at)
+
+    def poll(self, handle: SkyHandle) -> SkyJobObservation:
+        """A missing queue can also mean the cluster autodowned after success."""
+        return self.job(handle) or SkyJobObservation(SkyStatus.UNKNOWN, None, None)
+
+    def aws_region(self, handle: SkyHandle) -> str | None:
+        records = self._json_output(["status", "--output", "json", handle.cluster_name])
+        if not isinstance(records, list):
+            return None
+        matches = [row for row in records if isinstance(row, dict) and row.get("name") == handle.cluster_name]
+        if len(matches) == 1 and str(matches[0].get("cloud")).lower() == "aws":
+            region = matches[0].get("region")
+            if isinstance(region, str) and region:
+                return region
+        return None
+
+    def _json_output(self, command: Sequence[str]) -> object:
+        try:
+            result = self._run_fn(
+                ["sky", *command], capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode == 0:
+            for match in re.finditer(r"(?m)^[{\[]", result.stdout):
+                try:
+                    return json.loads(result.stdout[match.start():])
+                except ValueError:
+                    continue
+        return None
 
     def teardown(self, handle: SkyHandle) -> None:
         """Best-effort ``sky down``; never raises."""
-        result = self._run_fn(
-            ["sky", "down", "--yes", handle.cluster_name], capture_output=True, text=True,
-        )
-        if result.returncode != 0:
-            typer.echo(
-                f"Warning: `sky down {handle.cluster_name}` failed; check for a leftover cluster.",
-                err=True,
+        try:
+            result = self._run_fn(
+                ["sky", "down", "--yes", handle.cluster_name], capture_output=True, text=True, timeout=30,
             )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        typer.echo(
+            f"Warning: `sky down {handle.cluster_name}` failed. Check for a leftover cluster.",
+            err=True,
+        )
+
+
+@dataclass(slots=True, kw_only=True)
+class ExecutionResult:
+    status: str = "unknown"
+    exit_code: int = 1
+    failed: str | None = None
+    handle: SkyHandle | None = None
+    interrupted: bool = False
+    estimate_interrupted: bool = False
+    segments: list[ObservedSegment] = field(default_factory=list)
+    totals: ObservedTotals = field(default_factory=ObservedTotals)
+    duration_basis: str | None = None
+    detail: str = ""
+
+    @property
+    def segments_complete(self) -> bool:
+        return not self.segments or observed_duration_hours(self.segments) is not None
 
 
 @dataclass(slots=True)
-class DynamicLoopOutcome:
-    """Result of the dynamic event loop."""
-
+class DynamicLoopOutcome(ExecutionResult):
     state: JobRuntimeState
-    handle: SkyHandle | None = None
-    failed: str | None = None
-    interrupted: bool = False
-    # (cloud_region, start_utc, end_utc) for each launched segment, from the real clock.
-    segments: list[tuple[str, datetime, datetime]] = field(default_factory=list)
 
 
 def _probe_once(prober: Prober, region: str) -> bool | None:
@@ -543,54 +635,102 @@ def _run_dynamic_loop(
     the cluster (via ``runner``) and performs the launch/teardown side effects.
     """
     deadline = dyn.constraints.deadline_utc
-    out = DynamicLoopOutcome(state=state)
+    out = DynamicLoopOutcome(state=state, status="deadline_expired")
     handle: SkyHandle | None = None
     seg_start: datetime | None = None
+    submitted_at = state.now_utc
+    segment_open = False
     launch_failures = 0
     unknown_polls = 0
     failed_spot_regions: set[str] = set()
 
+    def close_segment(observation: SkyJobObservation) -> None:
+        assert handle is not None
+        nonlocal segment_open
+        out.segments.append((handle.region, handle.mode.value, observation.start or seg_start, observation.end))
+        segment_open = False
+
+    def wait(seconds: float) -> None:
+        remaining = (deadline - clock()).total_seconds()
+        if remaining > 0:
+            sleep(min(seconds, remaining))
+
     try:
         while not dyn.completed:
             now = clock()
-            if now >= deadline:
-                break
+            at_cutoff = now >= deadline
 
-            if state.mode != JobMode.IDLE:
-                assert handle is not None
-                status = runner.poll(handle)
-                if status is SkyStatus.UNKNOWN:
+            if handle is not None:
+                poll_started_at_cutoff = at_cutoff
+                try:
+                    observation = runner.poll(handle)
+                except OSError:
+                    observation = SkyJobObservation(SkyStatus.UNKNOWN, None, None)
+                now = clock()
+                at_cutoff = now >= deadline
+                observation = _validate_task_interval(observation, submitted_at, now, seg_start)
+                status = observation.status
+                if observation.start is not None:
+                    seg_start = observation.start
+                if at_cutoff and not poll_started_at_cutoff and status in (SkyStatus.RUNNING, SkyStatus.UNKNOWN):
+                    continue
+                if status is SkyStatus.UNKNOWN or (
+                    status is SkyStatus.PREEMPTED and handle.mode is not JobMode.SPOT
+                ):
                     unknown_polls += 1
-                    if unknown_polls > max_unknown_polls:
+                    if at_cutoff or unknown_polls > max_unknown_polls:
+                        out.status = "unknown"
                         out.failed = f"could not read job status on {handle.cluster_name}"
                         break
-                    sleep(poll_seconds)
+                    wait(poll_seconds)
                     continue
                 unknown_polls = 0
-                if status is SkyStatus.FAILED:
-                    out.failed = f"job failed on {handle.cluster_name}"
+                if status in (SkyStatus.FAILED, SkyStatus.CANCELLED):
+                    close_segment(observation)
+                    seg_start = None
+                    if status is SkyStatus.CANCELLED:
+                        out.status = "interrupted"
+                        out.failed = f"job cancelled on {handle.cluster_name}"
+                    else:
+                        out.status = "failed"
+                        out.failed = f"job failed on {handle.cluster_name}"
                     break
 
-                tick_hours = max((now - state.now_utc).total_seconds() / 3600.0, 0.0)
                 if status is SkyStatus.PREEMPTED:
+                    close_segment(observation)
+                    seg_start = None
                     runner.teardown(handle)
-                    if seg_start is not None:
-                        out.segments.append((handle.region, seg_start, now))
-                    handle, seg_start = None, None
+                    handle = None
                     state = dyn.advance_work(
-                        replace(state, now_utc=now), tick_hours, preempted=True,
+                        replace(state, now_utc=now), 0.0, preempted=True,
                     )
                 elif status is SkyStatus.SUCCEEDED:
-                    state = dyn.advance_work(state, tick_hours, completed=True)
+                    finish = observation.end
+                    assert finish is not None
+                    if finish <= deadline:
+                        out.status = "completed"
+                    close_segment(observation)
+                    seg_start = None
+                    tick_hours = max((finish - state.now_utc).total_seconds() / 3600.0, 0.0)
+                    try:
+                        state = dyn.advance_work(state, tick_hours, completed=True)
+                    except Exception as exc:
+                        typer.echo(f"Warning: planner accounting unavailable: {exc}", err=True)
+                    state = replace(state, now_utc=finish)
                     runner.teardown(handle)
-                    if seg_start is not None:
-                        out.segments.append((handle.region, seg_start, now))
-                    handle, seg_start = None, None
+                    handle = None
+                    break
                 else:
+                    tick_end = min(now, deadline)
+                    tick_hours = max((tick_end - state.now_utc).total_seconds() / 3600.0, 0.0)
                     state = dyn.advance_work(state, tick_hours)
-                sleep(poll_seconds)
+                    if at_cutoff:
+                        break
+                wait(poll_seconds)
                 continue
 
+            if at_cutoff:
+                break
             state = replace(state, now_utc=now)
             if spot_regions is None:
                 decision = dyn.decide(state)
@@ -601,20 +741,39 @@ def _run_dynamic_loop(
 
             if chosen is None:
                 state = dyn.wait_tick(state, decision, idle_tick_hours)
-                sleep(idle_tick_hours * 3600.0)
+                wait(idle_tick_hours * 3600.0)
                 continue
 
+            now = clock()
+            if now >= deadline:
+                break
+            submitted_at = now
             try:
                 new_handle = runner.launch(chosen.region, chosen.mode)
+            except KeyboardInterrupt:
+                handle = runner.attempted_handle
+                if handle is not None:
+                    segment_open = True
+                raise
+            except OSError as exc:
+                handle = runner.attempted_handle
+                segment_open = handle is not None
+                out.status = "unknown"
+                out.failed = f"SkyPilot launch outcome unavailable: {exc}"
+                break
             except SkyLaunchUncertainError as exc:
+                out.status = "unknown"
+                handle = exc.handle
+                segment_open = True
                 out.failed = str(exc)
                 break
+            provisioned_at = clock()
             if new_handle is None:
                 launch_failures += 1
                 if chosen.mode == JobMode.SPOT:
                     failed_spot_regions.add(chosen.region)
                     dyn.trackers[chosen.region].record_probe(
-                        now, available=False, source="launch"
+                        provisioned_at, available=False, source="launch"
                     )
                 dyn.events.append(
                     DynamicPlanEvent(
@@ -629,68 +788,39 @@ def _run_dynamic_loop(
                     )
                 )
                 if launch_failures >= max_launch_failures:
+                    out.status = "failed"
                     out.failed = f"launch failed {launch_failures} times in a row"
                     break
-                sleep(poll_seconds)
+                wait(poll_seconds)
                 continue
 
             launch_failures = 0
             failed_spot_regions.clear()
             handle = new_handle
+            segment_open = True
             if decision.safety_net:
                 state = dyn.fallback_to_ondemand(state, decision, run_to_completion=False)
             else:
-                state = dyn.launch_instance(state, decision)
-            seg_start = clock()
-            state = replace(state, now_utc=seg_start)
-            sleep(poll_seconds)
+                state = dyn.launch_instance(state, decision, provisioned_at=provisioned_at)
+            state = replace(state, now_utc=provisioned_at)
+            wait(poll_seconds)
     except KeyboardInterrupt:
         out.interrupted = True
+        if out.status != "completed":
+            out.status = "interrupted"
 
-    if handle is not None and seg_start is not None:
-        end = clock()
-        if end > seg_start:
-            out.segments.append((handle.region, seg_start, end))
+    if segment_open:
+        close_segment(SkyJobObservation(SkyStatus.UNKNOWN, None, None))
     out.state = state
     out.handle = handle
     return out
 
 
-def _echo_actual_segments(
-    job: JobSpec,
-    watt_time: WattTimeClient,
-    region_inputs: list[RegionPlanInput],
-    segments: list[tuple[str, datetime, datetime]],
-) -> None:
-    """Sum historical-MOER carbon over each launched segment (estimates, not certified)."""
-    if not segments:
-        return
-    wt_regions = {r.cloud_region: r.watttime_regions for r in region_inputs}
-    estimator = JobCarbonEstimator(watt_time)
-    total_co2 = 0.0
-    total_cost = 0.0
-    total_hours = 0.0
-    for region, start, end in segments:
-        try:
-            actual = estimator.compute_actual_run(
-                job=job,
-                cloud="aws",
-                cloud_region=region,
-                watttime_regions=wt_regions[region],
-                actual_start=start,
-                actual_end=end,
-                estimated_co2_kg=0.0,
-            )
-        except (KeyError, ValueError, WattTimeError) as err:
-            typer.echo(f"Warning: could not compute actual CO₂ for {region}: {err}", err=True)
-            continue
-        total_co2 += actual.actual_co2_kg
-        total_cost += actual.actual_cost_usd
-        total_hours += actual.actual_duration_hours
-    typer.echo(
-        f"\nActual IT CO₂ (estimate over {len(segments)} segment(s)): {total_co2:.3f}kg | "
-        f"Instance time: {total_hours:.1f}h | Cost: ${total_cost:.2f}"
-    )
+def _echo_actual_totals(totals: ObservedTotals, *, basis: str) -> None:
+    co2 = f"{totals.co2_kg:.3f}kg" if totals.co2_kg is not None else "unavailable"
+    hours = f"{totals.duration_hours:.2f}h" if totals.duration_hours is not None else "unavailable"
+    cost = f"${totals.cost_usd:.2f}" if totals.cost_usd is not None else "unavailable"
+    typer.echo(f"\nActual IT CO₂ estimate: {co2} | {basis}: {hours} | Cost estimate: {cost}")
 
 
 def _execute_dynamic_run(
@@ -708,9 +838,8 @@ def _execute_dynamic_run(
     observations: Mapping[str, Sequence[SpotObservation]] | None = None,
     on_observation: Callable[[str, SpotObservation], None] | None = None,
     advisor_bands: Mapping[str, int] | None = None,
-) -> int:
-    """Run the dynamic loop against a real cluster. Returns a process exit code."""
-    t0 = clock()  # time snapshot: constraints and DynamicJob are anchored here
+) -> DynamicLoopOutcome:
+    t0 = clock()
     constraints = replace(constraints, now_utc=t0)
     events: list[DynamicPlanEvent] = []
     bucket_hours = DEFAULT_BUCKET_HOURS
@@ -742,31 +871,36 @@ def _execute_dynamic_run(
         idle_tick_hours=idle_tick_hours,
         spot_regions=spot_regions,
     )
-    result = dyn.finalize(outcome.state)
-    modeled = aws_job_estimate_unavailable(job) is None
-    _echo_dynamic_plan(
-        result, title="Dynamic run (events; planner IT carbon is deterministic)", show_totals=modeled,
+    result = None
+    if not outcome.interrupted and (outcome.status != "completed" or dyn.completed):
+        try:
+            result = dyn.finalize(outcome.state)
+            _echo_dynamic_plan(
+                result, title="Dynamic run (events; planner IT carbon is deterministic)",
+                show_totals=aws_job_estimate_unavailable(job) is None,
+            )
+        except KeyboardInterrupt:
+            outcome.interrupted = True
+        except Exception as exc:
+            typer.echo(f"Warning: planner summary unavailable: {exc}", err=True)
+    _estimate_execution(
+        outcome, job, watt_time, {r.cloud_region: r.watttime_regions for r in region_inputs},
+        basis=OBSERVED_EXECUTION_SEGMENTS,
     )
-    if modeled:
-        _echo_actual_segments(job, watt_time, region_inputs, outcome.segments)
-
-    if outcome.handle is not None:
-        name = outcome.handle.cluster_name
-        typer.echo(
-            f"Warning: cluster {name} is still up. Inspect or tear it down with: sky down {name}",
-            err=True,
-        )
+    _echo_cleanup(outcome.handle)
     if outcome.interrupted:
         typer.echo("Interrupted.", err=True)
-        return 130
+        outcome.exit_code = 130
+        return outcome
     if outcome.failed:
         typer.echo(f"Error: {outcome.failed}", err=True)
-        return 1
-    if not result.deadline_met:
+        return outcome
+    if outcome.status != "completed":
         typer.echo("Error: finish-by deadline reached before the job finished.", err=True)
-        return 1
+        return outcome
     if (
-        constraints.carbon_budget_kg is not None
+        result is not None
+        and constraints.carbon_budget_kg is not None
         and result.total_carbon_kg > constraints.carbon_budget_kg
     ):
         typer.echo(
@@ -774,7 +908,8 @@ def _execute_dynamic_run(
             f"{constraints.carbon_budget_kg:.2f}kg.",
             err=True,
         )
-    return 0
+    outcome.exit_code = 0
+    return outcome
 
 
 def _resolve_db_path(db_opt: Path | None) -> Path:
@@ -1387,19 +1522,15 @@ def _ordered_spot_regions(
     )
     if eligible_regions is not None:
         visible = [row for row in visible if row.cloud_region in eligible_regions]
-    if fetch_scores and len(visible) > 1:
-        spec = yaml.safe_load(ctx.yaml_path.read_text())
-        resources = spec.get("resources") or {}
-        instance_type = resources.get("instance_type") if isinstance(resources, dict) else None
-        if isinstance(instance_type, str) and instance_type:
-            scores = get_spot_placement_scores(
-                instance_type, spec.get("num_nodes", 1), [row.cloud_region for row in visible]
-            )
-            visible.sort(key=lambda row: (row.expected_co2_kg_mean, -scores.get(row.cloud_region, 0)))
+    if fetch_scores and len(visible) > 1 and ctx.job.instance_type:
+        scores = get_spot_placement_scores(
+            ctx.job.instance_type, ctx.job.num_nodes, [row.cloud_region for row in visible]
+        )
+        visible.sort(key=lambda row: (row.expected_co2_kg_mean, -scores.get(row.cloud_region, 0)))
     return [row.cloud_region for row in visible]
 
 
-def _execute_deadline_launch(ctx: _LaunchContext) -> None:
+def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
     """Deadline path: monitored event loop (launch, poll, relaunch after preemption)."""
     options = ctx.options
     assert ctx.plan_constraints is not None and ctx.region_inputs is not None
@@ -1441,7 +1572,7 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> None:
             _ordered_spot_regions(ctx, {region.cloud_region for region in ctx.region_inputs})
             if options.use_spot else None
         )
-        loop_exit_code = _execute_dynamic_run(
+        outcome = _execute_dynamic_run(
             ctx.job,
             ctx.plan_constraints,
             ctx.region_inputs,
@@ -1459,11 +1590,10 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> None:
     finally:
         if observation_store is not None:
             observation_store.close()
-    if loop_exit_code != 0:
-        raise typer.Exit(loop_exit_code)
+    return outcome
 
 
-def _dispatch_launch(ctx: _LaunchContext) -> None:
+def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
     """Patch the YAML and run the selected launch mode (or a non-launch exit)."""
     options = ctx.options
     best = ctx.best
@@ -1521,48 +1651,166 @@ def _dispatch_launch(ctx: _LaunchContext) -> None:
         )
         raise typer.Exit(exit_code)
 
-    _require_sky_cli()
-
     if ctx.effective_finish_by is not None:
-        _execute_deadline_launch(ctx)
+        return _execute_deadline_launch(ctx)
+    return _execute_foreground_launch(ctx, patched, sky_cwd)
+
+
+def _echo_cleanup(handle: SkyHandle | None) -> None:
+    if handle is not None:
+        name = handle.cluster_name
+        typer.echo(f"Inspect or tear down cluster {name} with: sky down {name}", err=True)
+
+
+def _estimate_execution(
+    outcome: ExecutionResult,
+    job: JobSpec,
+    watt_time: WattTimeClient,
+    mappings: Mapping[str, list[tuple[str, float]]],
+    *,
+    basis: str,
+) -> None:
+    if not outcome.segments:
         return
+    hours = observed_duration_hours(outcome.segments)
+    outcome.duration_basis = basis if hours is not None else None
+    outcome.totals = ObservedTotals(duration_hours=hours)
+    if hours is None:
+        outcome.detail = "SkyPilot task timestamps unavailable or incomplete"
+    elif reason := aws_job_estimate_unavailable(job):
+        outcome.detail = reason
+    elif any(not region for region, _, _, _ in outcome.segments):
+        outcome.detail = "SkyPilot launch region is unknown"
+    else:
+        try:
+            outcome.totals = JobCarbonEstimator(watt_time).observed_totals(job, mappings, outcome.segments)
+            missing = [
+                metric for metric, value in (
+                    ("carbon", outcome.totals.co2_kg), ("cost", outcome.totals.cost_usd),
+                ) if value is None
+            ]
+            if missing:
+                outcome.detail = f"unavailable post-run {' and '.join(missing)} evidence"
+        except KeyboardInterrupt:
+            outcome.estimate_interrupted = True
+            outcome.detail = "post-run estimation interrupted"
+        except Exception:
+            outcome.detail = "post-run estimates unavailable"
+    _echo_actual_totals(outcome.totals, basis=basis)
+    if outcome.detail:
+        typer.echo(f"  {outcome.detail}", err=True)
 
-    start_time = datetime.now(UTC)
-    exit_code = launch_skypilot_with_patched_yaml(
-        patched, managed=ctx.managed, yes=options.yes, cwd=sky_cwd,
-    )
-    if exit_code != 0:
-        raise typer.Exit(exit_code)
 
-    if len(ordered_regions) > 1:
-        typer.echo("Actual IT CO₂ estimate unavailable: SkyPilot launch region is unknown.")
-        return
-
-    if aws_job_estimate_unavailable(ctx.job):
-        return
-
-    end_time = datetime.now(UTC)
+def _execute_foreground_launch(ctx: _LaunchContext, patched: str, sky_cwd: Path) -> ExecutionResult:
+    mode = JobMode.SPOT if ctx.use_spot else JobMode.ON_DEMAND
+    handle = SkyHandle(f"cs-{ctx.run_id}", ctx.region, mode)
+    if ctx.managed:
+        task = yaml.safe_load(patched)
+        task["name"] = handle.cluster_name
+        patched = yaml.safe_dump(task, sort_keys=False)
+    outcome = ExecutionResult(handle=None if ctx.managed else handle)
+    clock = ctx.options.clock or (lambda: datetime.now(UTC))
+    submitted_at = clock()
     try:
-        actual = JobCarbonEstimator(ctx.watt_time).compute_actual_run(
-            job=ctx.job,
-            cloud=ctx.cloud,
-            cloud_region=ctx.region,
-            watttime_regions=best.watttime_regions,
-            actual_start=start_time,
-            actual_end=end_time,
-            estimated_co2_kg=best.expected_co2_kg_mean if ctx.job.has_duration_estimate else 0.0,
+        outcome.exit_code = launch_skypilot_with_patched_yaml(
+            patched, managed=ctx.managed, yes=ctx.options.yes, cwd=sky_cwd,
+            cluster_name=None if ctx.managed else handle.cluster_name,
         )
-        comparison = (
-            f" | vs estimate: {actual.co2_savings_vs_estimate_pct:+.1f}%"
-            if ctx.job.has_duration_estimate else ""
+    except KeyboardInterrupt:
+        outcome.interrupted = True
+        outcome.exit_code = 130
+        outcome.status = "interrupted"
+
+    except OSError as exc:
+        outcome.detail = f"SkyPilot launch outcome unavailable: {exc}"
+        typer.echo(outcome.detail, err=True)
+
+    runner = SkyRunner(ctx._patched_yaml_for_launch, cwd=sky_cwd, run_id=ctx.run_id)
+    region = handle.region if len(ctx.ordinary_spot_regions) <= 1 else ""
+    observation = None
+    try:
+        observation = runner.job(handle, managed=True) if ctx.managed else runner.job(handle)
+        if observation is not None:
+            observation = _validate_task_interval(
+                observation, submitted_at, clock(), require_start=not ctx.managed,
+            )
+        if ctx.managed:
+            region = handle.region
+        if not region and not ctx.managed:
+            actual_region = runner.aws_region(handle)
+            if actual_region in ctx.ordinary_spot_regions:
+                region = actual_region
+    except KeyboardInterrupt:
+        outcome.interrupted = True
+        outcome.exit_code = 130
+        outcome.status = "interrupted"
+
+    if observation is not None:
+        outcome.segments.append((region, mode.value, observation.start, observation.end))
+        outcome.status = {
+            SkyStatus.SUCCEEDED: "completed",
+            SkyStatus.FAILED: "failed",
+            SkyStatus.CANCELLED: "interrupted",
+            SkyStatus.PREEMPTED: "failed",
+        }.get(observation.status, outcome.status)
+        if outcome.status in {"failed", "interrupted"} and outcome.exit_code == 0:
+            outcome.exit_code = 1
+        _estimate_execution(
+            outcome, ctx.job, ctx.watt_time,
+            {row.cloud_region: row.watttime_regions for row in ctx.estimates},
+            basis=OBSERVED_TASK_WINDOW,
         )
-        typer.echo(
-            f"\nActual IT CO₂ estimate: {actual.actual_co2_kg:.3f}kg | "
-            f"Duration: {actual.actual_duration_hours:.1f}h | "
-            f"Cost: ${actual.actual_cost_usd:.2f}{comparison}"
+    if outcome.status == "unknown" and not outcome.detail:
+        outcome.detail = "SkyPilot terminal job status unavailable"
+        typer.echo(outcome.detail, err=True)
+    if outcome.interrupted or outcome.status == "unknown":
+        if ctx.managed:
+            typer.echo(f"Inspect managed job {handle.job_id or handle.cluster_name} with sky jobs queue.", err=True)
+        else:
+            _echo_cleanup(handle)
+    return outcome
+
+
+def _require_sky_observations(*, status_required: bool) -> None:
+    commands = ("queue", "status") if status_required else ("queue",)
+    for command in commands:
+        try:
+            help_result = subprocess.run(
+                ["sky", command, "--help"], capture_output=True, text=True, timeout=15,
+            )
+            supported = help_result.returncode == 0 and bool(
+                re.search(r"--output[^\n]*\bjson\b", help_result.stdout, re.IGNORECASE)
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            supported = False
+        if not supported:
+            typer.echo(
+                f"SkyPilot needs `sky {command} --output json` for observed execution. "
+                "Upgrade SkyPilot (for example to 0.14.2 or later).",
+                err=True,
+            )
+            raise typer.Exit(1)
+
+
+def _require_launch_capabilities(ctx: _LaunchContext) -> None:
+    options = ctx.options
+    if options.dry_run or options.no_exec or options.validate_sky or options.sky_smoke:
+        return
+    _require_sky_cli()
+    managed = ctx.effective_finish_by is None and (ctx.managed or (ctx.use_spot and options.checkpoint))
+    if not managed:
+        _require_sky_observations(
+            status_required=ctx.effective_finish_by is None and ctx.use_spot and len(ctx.estimates) > 1,
         )
-    except (ValueError, WattTimeError) as e:
-        typer.echo(f"\nWarning: could not compute actual CO₂: {e}", err=True)
+
+
+def _exit_execution(outcome: ExecutionResult | None) -> None:
+    if outcome is None:
+        return
+    if outcome.interrupted or outcome.estimate_interrupted:
+        raise typer.Exit(130)
+    if outcome.exit_code != 0:
+        raise typer.Exit(outcome.exit_code)
 
 
 def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
@@ -1572,10 +1820,12 @@ def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
     and ``sleep`` default to wall-clock time and are injectable for tests.
     """
     ctx = _prepare_launch_context(yaml_path, options)
+    _require_launch_capabilities(ctx)
     _select_region(ctx)
     _record_run(ctx)
     _build_checkpoint_patch(ctx)
-    _dispatch_launch(ctx)
+    _exit_execution(_dispatch_launch(ctx))
+
 
 def run_cmd(
     yaml_path: Path = typer.Argument(..., help="Path to SkyPilot-style job YAML"),

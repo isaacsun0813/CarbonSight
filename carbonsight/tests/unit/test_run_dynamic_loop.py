@@ -1,5 +1,7 @@
 """Dynamic event loop in ``run.py``: fake clock + fake SkyPilot runner (no real sky calls)."""
 
+import json
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -9,12 +11,11 @@ import typer
 from carbonsight_cli.commands import run as run_mod
 from carbonsight_cli.commands.run import (
     SkyHandle,
+    SkyJobObservation,
     SkyLaunchUncertainError,
     SkyRunner,
     SkyStatus,
     _run_dynamic_loop,
-    parse_sky_cluster_status,
-    parse_sky_queue_job_state,
 )
 from carbonsight_core.cloud.aws.probe import ProbeResult
 from carbonsight_core.models import JobSpec
@@ -48,13 +49,15 @@ class FakeClock:
 class FakeRunner:
     """Scripted SkyRunner: ``launches`` gives launch results, ``polls`` per-launch status lists."""
 
-    def __init__(self, launches: list[bool], polls: list[list[SkyStatus]]) -> None:
+    def __init__(self, launches: list[bool], polls: list[list[SkyStatus | SkyJobObservation]]) -> None:
         self._launch_ok = list(launches)
         self._polls = [list(p) for p in polls]
         self.launched: list[SkyHandle] = []
         self.launch_requests: list[tuple[str, JobMode]] = []
         self.torn_down: list[SkyHandle] = []
         self._current = -1
+        self.launch_times: dict[str, datetime] = {}
+        self.clock = None
 
     def launch(self, region: str, mode: JobMode) -> SkyHandle | None:
         self.launch_requests.append((region, mode))
@@ -64,11 +67,19 @@ class FakeRunner:
         self._current += 1
         handle = SkyHandle(cluster_name=f"cs-test-{self._current}", region=region, mode=mode)
         self.launched.append(handle)
+        self.launch_times[handle.cluster_name] = self.clock() if self.clock else T0
         return handle
 
-    def poll(self, handle: SkyHandle) -> SkyStatus:
+    def poll(self, handle: SkyHandle) -> SkyJobObservation:
         script = self._polls[self.launched.index(handle)]
-        return script.pop(0) if len(script) > 1 else script[0]
+        observation = script.pop(0) if len(script) > 1 else script[0]
+        if isinstance(observation, SkyJobObservation):
+            return observation
+        start = self.launch_times[handle.cluster_name]
+        if observation is SkyStatus.UNKNOWN:
+            return SkyJobObservation(observation, None, None)
+        end = start + timedelta(minutes=15) if self.clock is None else self.clock()
+        return SkyJobObservation(observation, start, end if observation is not SkyStatus.RUNNING else None)
 
     def teardown(self, handle: SkyHandle) -> None:
         self.torn_down.append(handle)
@@ -114,6 +125,8 @@ def _constraints(deadline_hours: float, cold_start_hours: float = 0.0) -> PlanCo
 
 
 def _loop(dyn: DynamicJob, runner: FakeRunner, clock: FakeClock, **kwargs):
+    if isinstance(runner, FakeRunner):
+        runner.clock = clock
     return _run_dynamic_loop(
         dyn,
         dyn.make_initial_state(),
@@ -241,8 +254,9 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed and "cs-abc-1" in out.failed
+        assert out.status == "unknown" and not out.segments_complete
         assert dyn.trackers[REGION].observations == []
-        assert not out.segments
+        assert out.segments == [(REGION, "spot", None, None)]
 
     def test_deadline_with_job_still_running(self) -> None:
         job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=10.0)
@@ -252,7 +266,7 @@ class TestDynamicLoop:
 
         assert out.state.progress_hours < job.duration_hours
         assert out.handle is not None  # left up; run_launch tells the user to `sky down`
-        assert len(out.segments) == 1
+        assert out.segments == [(REGION, "spot", T0, None)]
         result = dyn.finalize(out.state)
         assert not result.deadline_met
         assert result.events[-1].event_type == DynamicEventType.MISSED_DEADLINE
@@ -264,6 +278,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0), max_unknown_polls=3)
 
         assert out.failed is not None and "job status" in out.failed
+        assert out.status == "unknown" and not out.segments_complete
 
     def test_failed_job_stops_loop(self) -> None:
         job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
@@ -272,6 +287,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed is not None and "job failed" in out.failed
+        assert out.status == "failed" and out.segments_complete
 
     def test_wait_when_nothing_to_launch(self) -> None:
         class WaitingJob(DynamicJob):
@@ -384,27 +400,6 @@ class TestLifetimePriorWiring:
         assert "probing disabled" in capsys.readouterr().err
 
 
-class TestSkyOutputParsers:
-    def test_queue_job_state(self) -> None:
-        text = (
-            "Job queue of cluster cs-abc-1\n"
-            "ID  NAME  SUBMITTED  STARTED  DURATION  RESOURCES  STATUS  LOG\n"
-            "1   task  1 min ago  1 min    -         1x[A100]   RUNNING sky logs 1\n"
-        )
-        assert parse_sky_queue_job_state(text) == "RUNNING"
-        assert parse_sky_queue_job_state(text.replace("RUNNING", "SUCCEEDED")) == "SUCCEEDED"
-        assert parse_sky_queue_job_state("No jobs.\n") is None
-
-    def test_cluster_status(self) -> None:
-        text = (
-            "NAME       LAUNCHED   RESOURCES   STATUS  AUTOSTOP  COMMAND\n"
-            "cs-abc-1   1 min ago  1x AWS(A100) UP      10m (down) sky launch\n"
-        )
-        assert parse_sky_cluster_status(text, "cs-abc-1") == "UP"
-        assert parse_sky_cluster_status(text, "cs-abc-2") is None
-        assert parse_sky_cluster_status("No existing clusters.\n", "cs-abc-1") is None
-
-
 def _cp(returncode: int, stdout: str = "") -> SimpleNamespace:
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
 
@@ -421,33 +416,65 @@ class TestSkyRunner:
             launch_fn=launch_fn or (lambda *a, **k: 0),
         )
 
-    def test_poll_reads_job_state(self) -> None:
-        runner = self._runner(lambda cmd, **k: _cp(0, "1 task RUNNING"))
-        assert runner.poll(self.HANDLE) is SkyStatus.RUNNING
-        runner = self._runner(lambda cmd, **k: _cp(0, "1 task SUCCEEDED"))
-        assert runner.poll(self.HANDLE) is SkyStatus.SUCCEEDED
-        runner = self._runner(lambda cmd, **k: _cp(0, "1 task FAILED_SETUP"))
-        assert runner.poll(self.HANDLE) is SkyStatus.FAILED
+    def test_poll_reads_only_the_bound_job_id_from_prefixed_queue(self) -> None:
+        handle = replace(self.HANDLE)
+        job = {
+            "job_id": 7, "job_name": "training", "username": "tester", "user_hash": "1234abcd",
+            "submitted_at": T0.timestamp() - 60, "start_at": T0.timestamp(), "end_at": None,
+            "status": "RUNNING", "resources": "1x {T4:1}", "log_path": "sky_logs/job",
+            "metadata": {}, "links": {},
+        }
+        unrelated = {**job, "job_id": 8, "status": "SUCCEEDED"}
+        replies = iter([[job], [unrelated, {**job, "status": "FAILED"}], [unrelated]])
 
-    def test_poll_missing_cluster_is_preemption(self) -> None:
-        def run_fn(cmd, **k):
-            return _cp(1) if cmd[1] == "queue" else _cp(0, "No existing clusters.\n")
+        def run_fn(cmd, **kwargs):
+            assert cmd == ["sky", "queue", "--output", "json", handle.cluster_name]
+            output = json.dumps({handle.cluster_name: next(replies), "other-cluster": [unrelated]}, indent=2)
+            return _cp(0, f"INFO: Fetching job queue for: {handle.cluster_name}\n{output}\n")
 
-        assert self._runner(run_fn).poll(self.HANDLE) is SkyStatus.PREEMPTED
+        runner = self._runner(run_fn)
+        assert runner.job(handle) == SkyJobObservation(SkyStatus.RUNNING, T0, None, T0 - timedelta(seconds=60))
+        assert handle.job_id == 7
+        assert runner.poll(handle).status is SkyStatus.FAILED
+        assert runner.poll(handle).status is SkyStatus.UNKNOWN
 
-    def test_poll_transient_errors_are_unknown(self) -> None:
-        up = "cs-abc-1 1 min ago 1x AWS UP 10m"
+    @pytest.mark.parametrize("response", [_cp(1), _cp(0, "Failed to get the job queue.\n{}"), _cp(0, "{}")])
+    def test_unreadable_queue_has_unknown_outcome(self, response) -> None:
+        assert self._runner(lambda *_a, **_k: response).poll(self.HANDLE).status is SkyStatus.UNKNOWN
 
-        def queue_blip(cmd, **k):
-            return _cp(1) if cmd[1] == "queue" else _cp(0, up)
+    @pytest.mark.parametrize("mode", [JobMode.SPOT, JobMode.ON_DEMAND])
+    def test_autodown_or_missing_cluster_after_delayed_poll_does_not_relaunch(self, mode) -> None:
+        chosen = replace(_spot_decision().chosen, mode=mode)
 
-        assert self._runner(queue_blip).poll(self.HANDLE) is SkyStatus.UNKNOWN
-        assert self._runner(lambda cmd, **k: _cp(1)).poll(self.HANDLE) is SkyStatus.UNKNOWN
-        for response in ("", "cs-abc-1 AWS INIT"):
-            def unclear(cmd, **k):
-                return _cp(1) if cmd[1] == "queue" else _cp(0, response)
+        class FixedJob(DynamicJob):
+            def decide(self, state):
+                return replace(_spot_decision(), chosen=chosen)
 
-            assert self._runner(unclear).poll(self.HANDLE) is SkyStatus.UNKNOWN
+        clock = FakeClock(T0)
+        launches = []
+        polls = []
+
+        def launch_fn(patched, **kwargs):
+            launches.append(kwargs["cluster_name"])
+            return 0
+
+        def run_fn(cmd, **kwargs):
+            assert cmd[1] == "queue"
+            polls.append(clock())
+            if len(polls) == 1:
+                return _cp(0, json.dumps({cmd[-1]: [{
+                    "job_id": 7, "status": "RUNNING", "submitted_at": T0.timestamp(),
+                    "start_at": (T0 + timedelta(seconds=20)).timestamp(),
+                }]}))
+            return _cp(0, f"INFO: Fetching job queue for: {cmd[-1]}\nFailed to get the job queue.\n{{}}")
+
+        dyn = FixedJob(JobSpec(gpu_type="T4", duration_hours=0.5), _constraints(1), _regions(), [])
+        out = _loop(dyn, self._runner(run_fn, launch_fn), clock, poll_seconds=1200)
+        assert len(launches) == 1
+        assert polls[-1] == dyn.constraints.deadline_utc
+        assert out.status == "unknown" and not out.segments_complete
+        assert out.segments == [(REGION, mode.value, T0 + timedelta(seconds=20), None)]
+        assert DynamicEventType.PREEMPT not in _types(dyn)
 
     def test_launch_success_names_cluster_and_stops_reprompting(self) -> None:
         calls: list[dict] = []
@@ -503,7 +530,6 @@ class TestSkyRunner:
 
 
 def test_execute_dynamic_run_exit_codes(monkeypatch) -> None:
-    monkeypatch.setattr(run_mod, "_echo_actual_segments", lambda *a, **k: None)
     job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
     clock = FakeClock(T0)
 
@@ -524,7 +550,7 @@ def test_execute_dynamic_run_exit_codes(monkeypatch) -> None:
         clock=clock,
         sleep=clock.sleep,
     )
-    assert ok == 0
+    assert ok.exit_code == 0 and ok.status == "completed"
 
     clock = FakeClock(T0)
     late = run_mod._execute_dynamic_run(
@@ -538,7 +564,7 @@ def test_execute_dynamic_run_exit_codes(monkeypatch) -> None:
         clock=clock,
         sleep=clock.sleep,
     )
-    assert late == 1
+    assert late.exit_code == 1 and late.status == "deadline_expired"
 
 
 class TestBudgetVsDeadlineMessages:
@@ -580,3 +606,402 @@ def test_running_job_past_estimate_reaches_deadline_without_false_success() -> N
     assert not dyn.finalize(out.state).deadline_met
     assert out.handle is not None
     assert DynamicEventType.COMPLETE not in _types(dyn)
+
+
+@pytest.mark.parametrize("missing", [None, "mapping", "response"])
+def test_dynamic_post_run_totals_use_observed_mode_and_exclude_idle(monkeypatch, missing):
+    from carbonsight_core.estimator.power_model import expected_it_power_w
+    from carbonsight_core.estimator.pricing import estimate_cost_usd
+    from carbonsight_core.watttime import LB_TO_KG
+
+    alternate = "eu-north-1"
+    initial = _spot_decision()
+    restart = replace(initial, chosen=replace(initial.chosen, region=alternate, mode=JobMode.ON_DEMAND))
+    decisions = iter((initial, replace(initial, chosen=None), restart))
+
+    class ScriptedRun(DynamicJob):
+        def decide(self, state):
+            return next(decisions)
+
+    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedRun)
+    clock = FakeClock(T0)
+    regions = _regions()
+    regions.append(replace(
+        regions[0], cloud_region=alternate,
+        watttime_regions=[] if missing == "mapping" else [("SE", 1.0)],
+    ))
+
+    def historical(grid, start, end):
+        if grid == "SE" and missing == "response":
+            return []
+        value = 100 if grid == "PACW" else 300
+        return [
+            {"point_time": (start + timedelta(minutes=5 * index)).isoformat(), "value": value}
+            for index in range(int((end - start).total_seconds() // 300))
+        ]
+
+    job = JobSpec(gpu_type="T4", duration_hours=0.25)
+    runner = FakeRunner([True, True], [[SkyStatus.PREEMPTED], [SkyStatus.SUCCEEDED]])
+    runner.clock = clock
+    outcome = run_mod._execute_dynamic_run(
+        job, _constraints(8), regions, runner,
+        SimpleNamespace(get_historical=historical),
+        poll_seconds=900, idle_tick_hours=1, clock=clock, sleep=clock.sleep,
+    )
+    assert outcome.status == "completed"
+    assert outcome.segments == [
+        (REGION, "spot", T0, T0 + timedelta(minutes=15)),
+        (alternate, "on_demand", T0 + timedelta(minutes=90), T0 + timedelta(minutes=105)),
+    ]
+    assert outcome.totals.duration_hours == 0.5
+    assert outcome.totals.cost_usd == pytest.approx(
+        estimate_cost_usd("T4", 1, 0.25, REGION, use_spot=True)
+        + estimate_cost_usd("T4", 1, 0.25, alternate),
+    )
+    if missing:
+        assert outcome.totals.co2_kg is None
+    else:
+        assert outcome.totals.co2_kg == pytest.approx(expected_it_power_w(job) / 1e6 * 0.25 * (100 + 300) * LB_TO_KG)
+    assert job.duration_hours == 0.25
+
+
+def test_dynamic_launch_crossing_deadline_keeps_segment_end_open():
+    clock = FakeClock(T0)
+
+    class SlowRunner(FakeRunner):
+        def launch(self, region, mode):
+            clock.sleep(3700)
+            return super().launch(region, mode)
+
+    job = JobSpec(gpu_type="T4", duration_hours=0.25)
+    dyn = ScriptedJob(job, _constraints(1), _regions(), [], simulate_preemption=False)
+    runner = SlowRunner([True], [[SkyStatus.RUNNING]])
+    outcome = _loop(dyn, runner, clock)
+    assert outcome.status == "deadline_expired"
+    assert outcome.segments == [(REGION, "spot", T0 + timedelta(seconds=3700), None)]
+    assert not outcome.segments_complete
+
+
+@pytest.mark.parametrize(("finish_offset", "expected"), [
+    (-1, "completed"),
+    (0, "completed"),
+    (1, "deadline_expired"),
+])
+def test_cutoff_poll_uses_authoritative_start_and_finish(finish_offset, expected):
+    clock = FakeClock(T0)
+    constraints = _constraints(0.5)
+    start = T0 + timedelta(minutes=2)
+    end = constraints.deadline_utc + timedelta(seconds=finish_offset)
+
+    class Runner(FakeRunner):
+        def poll(self, handle):
+            if clock() < constraints.deadline_utc:
+                return SkyJobObservation(SkyStatus.RUNNING, start, None)
+            clock.sleep(5)
+            return SkyJobObservation(SkyStatus.SUCCEEDED, start, end)
+
+    dyn = ScriptedJob(
+        JobSpec(gpu_type="T4", duration_hours=0.25), constraints, _regions(), [], simulate_preemption=False,
+    )
+    runner = Runner([True], [])
+    out = _loop(dyn, runner, clock, poll_seconds=1200)
+    assert clock() == constraints.deadline_utc + timedelta(seconds=5)
+    assert out.status == expected
+    assert dyn.finalize(out.state).deadline_met is (expected == "completed")
+    assert out.segments == [(REGION, "spot", start, end)]
+    assert runner.torn_down == runner.launched
+
+
+def test_deadline_cancellation_keeps_observed_window_and_failure_exit(monkeypatch):
+    clock = FakeClock(T0)
+    observation = SkyJobObservation(
+        SkyStatus.CANCELLED, T0 + timedelta(minutes=1), T0 + timedelta(minutes=10),
+    )
+    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedJob)
+    runner = FakeRunner([True], [[observation]])
+    out = run_mod._execute_dynamic_run(
+        JobSpec(gpu_type="T4", duration_hours=1), _constraints(8), _regions(), runner, object(),
+        poll_seconds=900, idle_tick_hours=1, clock=clock, sleep=clock.sleep,
+    )
+    assert out.status == "interrupted" and out.exit_code == 1
+    assert out.totals.duration_hours == pytest.approx(9 / 60)
+    assert len(runner.launched) == 1
+
+
+@pytest.mark.parametrize("interrupt", ["idle", "cleanup", "planner_interrupt", "planner_failure", "estimator_failure"])
+def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(monkeypatch, interrupt):
+    clock = FakeClock(T0)
+    decision = _spot_decision()
+    decisions = iter([decision, replace(decision, chosen=None)])
+
+    class ScriptedRun(DynamicJob):
+        def decide(self, state):
+            return next(decisions)
+
+        def advance_work(self, state, tick_hours, **kwargs):
+            if kwargs.get("completed"):
+                if interrupt == "planner_interrupt":
+                    raise KeyboardInterrupt
+                if interrupt == "planner_failure":
+                    raise RuntimeError("planner unavailable")
+            return super().advance_work(state, tick_hours, **kwargs)
+
+    class Runner(FakeRunner):
+        def teardown(self, handle):
+            if interrupt == "cleanup":
+                raise KeyboardInterrupt
+            super().teardown(handle)
+
+    def sleep(seconds):
+        if interrupt == "idle" and seconds == 3600:
+            raise KeyboardInterrupt
+        clock.sleep(seconds)
+
+    def estimate(*args, **kwargs):
+        raise RuntimeError("estimator unavailable")
+
+    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedRun)
+    if interrupt == "estimator_failure":
+        monkeypatch.setattr(run_mod.JobCarbonEstimator, "observed_totals", estimate)
+    status = SkyStatus.PREEMPTED if interrupt == "idle" else SkyStatus.SUCCEEDED
+    outcome = run_mod._execute_dynamic_run(
+        JobSpec(gpu_type="T4", duration_hours=0.25), _constraints(8), _regions(),
+        Runner([True], [[status]]), object(),
+        poll_seconds=900, idle_tick_hours=1, clock=clock, sleep=sleep,
+    )
+    assert outcome.status == ("interrupted" if interrupt == "idle" else "completed")
+    assert outcome.exit_code == (0 if interrupt in {"estimator_failure", "planner_failure"} else 130)
+    assert outcome.segments == [(REGION, "spot", T0, T0 + timedelta(minutes=15))]
+    assert outcome.segments_complete and outcome.totals.duration_hours == 0.25
+    assert outcome.totals.co2_kg is None
+    if interrupt == "estimator_failure":
+        assert outcome.totals.cost_usd is None
+    else:
+        assert outcome.totals.cost_usd > 0
+    assert (outcome.handle is not None) is (interrupt in {"cleanup", "planner_interrupt"})
+
+
+def test_slow_selection_cannot_submit_at_cutoff():
+    clock = FakeClock(T0)
+
+    class SlowSelection(ScriptedJob):
+        def decide(self, state):
+            clock.sleep(3600)
+            return _spot_decision()
+
+    dyn = SlowSelection(JobSpec(gpu_type="T4", duration_hours=.25), _constraints(1), _regions(), [])
+    runner = FakeRunner([], [])
+    outcome = _loop(dyn, runner, clock)
+    assert outcome.status == "deadline_expired"
+    assert not runner.launched
+
+
+def test_interrupted_provisioning_retains_attempted_cluster(monkeypatch, capsys):
+    clock = FakeClock(T0)
+
+    def launch(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedJob)
+    runner = SkyRunner(lambda *a: "", cwd=None, run_id="interrupted", launch_fn=launch)
+    outcome = run_mod._execute_dynamic_run(
+        JobSpec(gpu_type="T4", duration_hours=.25), _constraints(1), _regions(), runner, object(),
+        poll_seconds=60, idle_tick_hours=.25, clock=clock, sleep=clock.sleep,
+    )
+    assert outcome.status == "interrupted" and outcome.exit_code == 130
+    assert outcome.segments == [(REGION, "spot", None, None)]
+    assert "sky down cs-interrupted-1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("records", [
+    [{"job_id": 1, "status": "RUNNING"}, {"job_id": 2, "status": "SUCCEEDED"}],
+    [{"job_id": True, "status": "SUCCEEDED"}],
+    [{"job_id": 0, "status": "SUCCEEDED"}],
+    [{"job_id": 1, "status": "training said SUCCEEDED"}],
+    ["SUCCEEDED"],
+])
+def test_queue_does_not_bind_ambiguous_or_malformed_jobs(records):
+    handle = SkyHandle("target", REGION, JobMode.SPOT)
+    runner = SkyRunner(
+        lambda *a: "", cwd=None, run_id="test",
+        run_fn=lambda *a, **kw: _cp(0, "SUCCEEDED\n" + json.dumps({"target": records})),
+    )
+    assert runner.poll(handle).status is SkyStatus.UNKNOWN
+    assert handle.job_id is None
+
+
+@pytest.mark.parametrize("start, end, expected", [
+    (-1, 0, (None, None)),
+    (float("nan"), float("inf"), (None, None)),
+    (T0.timestamp() + 10, T0.timestamp(), (T0 + timedelta(seconds=10), T0)),
+])
+def test_queue_timestamp_sentinels_and_reversed_bounds(start, end, expected):
+    handle = SkyHandle("target", REGION, JobMode.SPOT)
+    runner = SkyRunner(
+        lambda *a: "", cwd=None, run_id="test",
+        run_fn=lambda *a, **kw: _cp(0, json.dumps({"target": [{
+            "job_id": 1, "status": "SUCCEEDED", "submitted_at": T0.timestamp(), "start_at": start, "end_at": end,
+        }]})),
+    )
+    observation = runner.poll(handle)
+    assert (observation.start, observation.end) == expected
+
+
+def test_pending_setup_at_cutoff_never_gets_submission_as_task_start():
+    clock = FakeClock(T0)
+    dyn = ScriptedJob(JobSpec(gpu_type="T4", duration_hours=.25), _constraints(1), _regions(), [])
+    runner = FakeRunner([True], [[SkyJobObservation(SkyStatus.RUNNING, None, None)]])
+    outcome = _loop(dyn, runner, clock)
+    assert outcome.status == "deadline_expired"
+    assert outcome.segments == [(REGION, "spot", None, None)]
+
+
+@pytest.mark.parametrize(("start_min", "end_min"), [(-1, 20), (1, 20), (3, 20), (2, 1), (2, 31)])
+def test_invalid_cutoff_success_cannot_replace_cached_task_start(start_min, end_min):
+    clock = FakeClock(T0)
+    valid_start = T0 + timedelta(minutes=2)
+    runner = FakeRunner([True], [[
+        SkyJobObservation(SkyStatus.RUNNING, valid_start, None),
+        SkyJobObservation(
+            SkyStatus.SUCCEEDED,
+            T0 + timedelta(minutes=start_min),
+            T0 + timedelta(minutes=end_min),
+        ),
+    ]])
+    dyn = ScriptedJob(
+        JobSpec(gpu_type="T4", duration_hours=.25), _constraints(.5), _regions(), [], simulate_preemption=False,
+    )
+    outcome = _loop(dyn, runner, clock)
+    assert outcome.status == "unknown"
+    assert outcome.segments == [(REGION, "spot", valid_start, None)]
+    assert len(runner.launched) == 1
+    assert not runner.torn_down
+
+
+def test_spot_history_uses_observed_provisioning_time_before_preemption():
+    clock = FakeClock(T0)
+    observed = []
+    dyn = ScriptedJob(
+        JobSpec(gpu_type="T4", duration_hours=.25), _constraints(2, cold_start_hours=.5), _regions(), [],
+        simulate_preemption=False, on_observation=lambda region, obs: observed.append(obs),
+    )
+
+    class Runner(FakeRunner):
+        def launch(self, region, mode):
+            clock.sleep(60)
+            return super().launch(region, mode)
+
+    runner = Runner([True, True], [[SkyStatus.PREEMPTED], [SkyStatus.SUCCEEDED]])
+    assert _loop(dyn, runner, clock).status == "completed"
+    assert [(obs.source, obs.time_utc) for obs in observed] == [
+        ("launch", T0 + timedelta(minutes=1)),
+        ("preemption", T0 + timedelta(minutes=16)),
+        ("launch", T0 + timedelta(minutes=32)),
+    ]
+    assert dyn.events[0].time_utc == T0 + timedelta(minutes=30)
+
+
+@pytest.mark.parametrize(("status", "start_seconds", "expected_status", "expected_bounds"), [
+    ("SUCCEEDED", 30, "unknown", (None, None)),
+    ("SUCCEEDED", 90, "completed", (90, 120)),
+    ("CANCELLED", None, "interrupted", (None, 120)),
+])
+def test_queue_uses_task_submission_and_preserves_pending_cancellation(
+    status, start_seconds, expected_status, expected_bounds,
+):
+    clock = FakeClock(T0)
+
+    def run_fn(cmd, **kwargs):
+        if cmd[1] == "down":
+            return _cp(0)
+        assert cmd[1] == "queue"
+        return _cp(0, json.dumps({cmd[-1]: [{
+            "job_id": 7, "job_name": "training", "username": "tester", "user_hash": "1234abcd",
+            "submitted_at": T0.timestamp() + 60,
+            "start_at": T0.timestamp() + start_seconds if start_seconds is not None else None,
+            "end_at": T0.timestamp() + 120,
+            "status": status, "resources": "1x {T4:1}", "log_path": "sky_logs/job",
+        }]}))
+
+    runner = SkyRunner(
+        lambda *_: "", cwd=None, run_id="test", run_fn=run_fn, launch_fn=lambda *a, **kw: 0,
+    )
+    job = JobSpec(gpu_type="T4", duration_hours=.25)
+    out = run_mod._execute_dynamic_run(
+        job, _constraints(.5), _regions(), runner, object(),
+        poll_seconds=300, idle_tick_hours=1, clock=clock, sleep=clock.sleep,
+    )
+    bounds = tuple(T0 + timedelta(seconds=offset) if offset is not None else None for offset in expected_bounds)
+    assert out.status == expected_status
+    assert len(out.segments) == 1
+    region, _, start, end = out.segments[0]
+    assert region == REGION and (start, end) == bounds
+    if start_seconds is None:
+        assert out.totals == run_mod.ObservedTotals()
+
+
+@pytest.mark.parametrize("finishes", [True, False])
+def test_poll_that_crosses_cutoff_gets_one_final_observation(finishes):
+    clock = FakeClock(T0)
+    constraints = _constraints(.5)
+    deadline = constraints.deadline_utc
+    poll_starts = []
+    start = T0 + timedelta(minutes=2)
+    finish = deadline - timedelta(seconds=1)
+
+    class Runner(FakeRunner):
+        def poll(self, handle):
+            poll_starts.append(clock())
+            if len(poll_starts) == 1:
+                clock.sleep(61)
+            elif finishes:
+                return SkyJobObservation(SkyStatus.SUCCEEDED, start, finish)
+            return SkyJobObservation(SkyStatus.RUNNING, start, None)
+
+    dyn = ScriptedJob(
+        JobSpec(gpu_type="T4", duration_hours=.25), constraints, _regions(), [], simulate_preemption=False,
+    )
+    out = _loop(dyn, Runner([True], []), clock, poll_seconds=1740)
+    assert poll_starts == [deadline - timedelta(minutes=1), deadline + timedelta(seconds=1)]
+    assert out.status == ("completed" if finishes else "deadline_expired")
+    assert out.segments == [(REGION, "spot", start, finish if finishes else None)]
+
+
+@pytest.mark.parametrize("recovery_count", [0, 1])
+def test_managed_job_matches_run_name_and_preserves_recovery_uncertainty(recovery_count):
+    handle = SkyHandle("cs-owned", REGION, JobMode.SPOT)
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        assert kwargs["timeout"] == 30
+        row = {
+            "job_id": 7, "job_name": "cs-owned", "status": "SUCCEEDED",
+            "submitted_at": T0.timestamp(), "start_at": T0.timestamp() + 10,
+            "end_at": T0.timestamp() + 100, "cloud": "AWS", "region": REGION,
+            "recovery_count": recovery_count,
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps([
+            dict(row, job_name="someone-else", job_id=8), row,
+        ]))
+
+    runner = SkyRunner(lambda *_: "", cwd=None, run_id="owned", run_fn=run)
+    observation = runner.job(handle, managed=True)
+    assert observation.status is SkyStatus.SUCCEEDED
+    assert (observation.start is None) == bool(recovery_count)
+    assert observation.end == T0 + timedelta(seconds=100)
+    assert handle.job_id == 7 and handle.region == REGION
+    assert commands[0][:3] == ["sky", "jobs", "queue"]
+
+
+def test_status_query_timeout_leaves_job_unknown():
+    handle = SkyHandle("cs-owned", REGION, JobMode.SPOT)
+
+    def run(command, **kwargs):
+        assert kwargs["timeout"] == 30
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    runner = SkyRunner(lambda *_: "", cwd=None, run_id="owned", run_fn=run)
+    assert runner.poll(handle).status is SkyStatus.UNKNOWN
+    assert runner.aws_region(handle) is None
+    assert handle.cluster_name == "cs-owned"

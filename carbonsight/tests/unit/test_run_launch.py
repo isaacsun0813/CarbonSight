@@ -7,6 +7,7 @@ services (registry, WattTime, ranking, ledger, SkyPilot) are faked.
 """
 
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -74,16 +75,12 @@ def harness(tmp_path: Path, monkeypatch):
         def __init__(self, watt_time):
             pass
 
-        def compute_actual_run(self, **kwargs):
-            return SimpleNamespace(
-                actual_co2_kg=0.9,
-                actual_duration_hours=1.0,
-                actual_cost_usd=9.0,
-                co2_savings_vs_estimate_pct=10.0,
-            )
+        def observed_totals(self, *args):
+            return run_mod.ObservedTotals(duration_hours=1, co2_kg=0.9, cost_usd=9.0)
 
     def fake_launch(patched, **kwargs):
         calls["launches"].append((patched, kwargs))
+        calls["task_start"] = run_mod.datetime.now(run_mod.UTC)
         return 0
 
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
@@ -104,6 +101,13 @@ def harness(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", fake_launch)
     monkeypatch.setattr(run_mod, "JobCarbonEstimator", FakeEstimator)
     monkeypatch.setattr(run_mod, "_require_sky_cli", lambda: None)
+    monkeypatch.setattr(run_mod, "_require_sky_observations", lambda **kw: None)
+    def job(*args):
+        start = calls.get("task_start")
+        return run_mod.SkyJobObservation(run_mod.SkyStatus.SUCCEEDED, start, run_mod.datetime.now(run_mod.UTC))
+
+    monkeypatch.setattr(run_mod.SkyRunner, "job", job)
+    monkeypatch.setattr(run_mod.SkyRunner, "aws_region", lambda *a: None)
     return yaml_path, calls
 
 
@@ -179,8 +183,8 @@ def test_static_spot_orders_only_affordable_regions(harness, monkeypatch, capsys
         assert score_calls[0][:2] == ("g4dn.xlarge", 1)
         assert len(calls["launches"]) == 1
         patched = calls["launches"][0][0]
-        assert "SkyPilot launch region is unknown" in captured.out
-        assert "Actual IT CO₂ estimate:" not in captured.out
+        assert "SkyPilot launch region is unknown" in captured.err
+        assert "Actual IT CO₂ estimate: unavailable" in captured.out
 
     initial = ["region-0", "region-1"] if preview else ["region-1", "region-0"]
     assert FakeLedger.records[0].cloud_region == initial[0]
@@ -478,11 +482,67 @@ def test_unmodeled_shapes_keep_resources_in_deadline_launch(harness, monkeypatch
         patched = yaml.safe_load(runner._yaml_for_launch("eu-north-1", False))
         assert patched["num_nodes"] == nodes
         assert resources.items() <= patched["resources"].items()
-        return 0
+        return run_mod.ExecutionResult(status="completed", exit_code=0)
 
     monkeypatch.setattr(run_mod, "_execute_dynamic_run", execute)
     _run(yaml_path, finish_by=finish_by)
     assert not FakeLedger.records
+
+
+@pytest.mark.parametrize("missing", ["queue", "status", None])
+def test_local_sky_capability_gate(harness, monkeypatch, missing):
+    yaml_path, calls = harness
+    monkeypatch.undo()
+    commands = []
+
+    def run(args, **kwargs):
+        commands.append(args)
+        return SimpleNamespace(
+            returncode=0, stdout="--output [table|json]" if args[1] != missing else "",
+        )
+
+    monkeypatch.setattr(run_mod.subprocess, "run", run)
+    if missing:
+        with pytest.raises(typer.Exit):
+            run_mod._require_sky_observations(status_required=True)
+    else:
+        run_mod._require_sky_observations(status_required=True)
+    assert all(args[-1] == "--help" for args in commands)
+    assert [args[1] for args in commands] == (["queue"] if missing == "queue" else ["queue", "status"])
+    assert not calls["launches"]
+
+
+def test_observation_gate_precedes_probes_and_launch(harness, monkeypatch):
+    yaml_path, calls = harness
+    def unsupported(**kwargs):
+        raise typer.Exit(1)
+
+    monkeypatch.setattr(run_mod, "_require_sky_observations", unsupported)
+    monkeypatch.setattr(run_mod, "_select_region", lambda *a: pytest.fail("selection before capability check"))
+    with pytest.raises(typer.Exit):
+        _run(yaml_path, finish_by="2099-01-01T01:00:00Z", probe_before_plan=True)
+    assert not calls["launches"]
+
+
+def test_managed_completion_uses_observed_job(harness, monkeypatch):
+    yaml_path, calls = harness
+    outcomes = []
+    monkeypatch.setattr(run_mod, "_exit_execution", outcomes.append)
+
+    def job(runner, handle, *, managed=False):
+        assert managed
+        assert yaml.safe_load(calls["launches"][0][0])["name"] == handle.cluster_name
+        handle.region = "eu-north-1"
+        return run_mod.SkyJobObservation(
+            run_mod.SkyStatus.SUCCEEDED, calls["task_start"], run_mod.datetime.now(run_mod.UTC),
+        )
+
+    monkeypatch.setattr(run_mod.SkyRunner, "job", job)
+    _run(yaml_path, managed=True)
+    assert calls["launches"][0][1].get("detach", False) is False
+    assert outcomes[0].status == "completed"
+    assert outcomes[0].totals.co2_kg == .9
+
 
 
 @pytest.mark.parametrize("use_spot", [False, True])
@@ -498,3 +558,21 @@ def test_cpu_deadline_plans_an_initial_launch_without_gpu_price(use_spot):
     assert result.initial_launch is not None
     assert result.initial_launch.mode is (run_mod.JobMode.SPOT if use_spot else run_mod.JobMode.ON_DEMAND)
     assert result.events[0].event_type is run_mod.DynamicEventType.LAUNCH
+
+
+@pytest.mark.parametrize(("start_offset", "end_offset"), [(-1, 10), (5, 4), (5, 21), (None, 10)])
+def test_foreground_rejects_unverified_success_interval(harness, monkeypatch, capsys, start_offset, end_offset):
+    yaml_path, _ = harness
+    submitted = run_mod.datetime(2026, 1, 1, tzinfo=run_mod.UTC)
+    observation = run_mod.SkyJobObservation(
+        run_mod.SkyStatus.SUCCEEDED,
+        submitted + timedelta(seconds=start_offset) if start_offset is not None else None,
+        submitted + timedelta(seconds=end_offset),
+    )
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a: observation)
+    times = iter([submitted, submitted + timedelta(seconds=20)])
+    _run(yaml_path, use_spot=False, clock=lambda: next(times))
+    output = capsys.readouterr()
+    assert "SkyPilot task timestamps unavailable or incomplete" in output.err
+    assert "Inspect or tear down" in output.err
+    assert "Cost estimate: unavailable" in output.out
