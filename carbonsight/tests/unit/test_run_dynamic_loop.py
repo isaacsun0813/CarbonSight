@@ -1,10 +1,12 @@
 """Dynamic event loop in ``run.py``: fake clock + fake SkyPilot runner (no real sky calls)."""
 
 import json
+import sqlite3
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import typer
@@ -206,6 +208,8 @@ class TestDynamicLoop:
         ]
         assert "launch failed" in dyn.events[0].notes
         assert out.failed is None
+        sources = [(obs.source, obs.available) for obs in dyn.trackers[REGION].observations]
+        assert sources == [("launch", False), ("launch", True)]
 
     def test_repeated_launch_failures_give_up(self) -> None:
         job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
@@ -254,17 +258,20 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed and "cs-abc-1" in out.failed
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
         assert dyn.trackers[REGION].observations == []
         assert out.segments == [(REGION, "spot", None, None)]
 
-    def test_deadline_with_job_still_running(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=10.0)
+    @pytest.mark.parametrize("duration_hours", [0.25, 10.0])
+    def test_deadline_with_job_still_running(self, duration_hours) -> None:
+        job = JobSpec(gpu_type="A100", duration_hours=duration_hours)
         dyn = ScriptedJob(job, _constraints(1.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([True], [[SkyStatus.RUNNING]])
         out = _loop(dyn, runner, FakeClock(T0))
 
-        assert out.state.progress_hours < job.duration_hours
+        assert out.state.progress_hours == 1.0
+        assert not dyn.completed
+        assert DynamicEventType.COMPLETE not in _types(dyn)
         assert out.handle is not None  # left up; run_launch tells the user to `sky down`
         assert out.segments == [(REGION, "spot", T0, None)]
         result = dyn.finalize(out.state)
@@ -278,7 +285,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0), max_unknown_polls=3)
 
         assert out.failed is not None and "job status" in out.failed
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
 
     def test_failed_job_stops_loop(self) -> None:
         job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
@@ -287,7 +294,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed is not None and "job failed" in out.failed
-        assert out.status == "failed" and out.segments_complete
+        assert out.status == "failed" and run_mod.observed_duration_hours(out.segments) is not None
 
     def test_wait_when_nothing_to_launch(self) -> None:
         class WaitingJob(DynamicJob):
@@ -303,16 +310,6 @@ class TestDynamicLoop:
         assert set(_types(dyn)) == {DynamicEventType.IDLE}
         assert len(dyn.events) == 3  # one per hour until the deadline
         assert out.state.progress_hours == 0.0
-
-
-class TestLaunchObservations:
-    def test_failed_spot_launch_is_tagged_launch(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
-        dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
-        runner = FakeRunner([False, True], [[SkyStatus.SUCCEEDED]])
-        _loop(dyn, runner, FakeClock(T0))
-        sources = [(o.source, o.available) for o in dyn.trackers[REGION].observations]
-        assert sources == [("launch", False), ("launch", True)]
 
 
 class TestLifetimePriorWiring:
@@ -400,6 +397,25 @@ class TestLifetimePriorWiring:
         assert "probing disabled" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("failure", ["open", "write"])
+def test_spot_history_failure_warns_and_allows_execution(tmp_path, monkeypatch, capsys, failure):
+    path = tmp_path / "history.db"
+    error = sqlite3.OperationalError("disk unavailable")
+    if failure == "open":
+        monkeypatch.setattr(run_mod, "SpotObservationStore", Mock(side_effect=error))
+    else:
+        store = run_mod.SpotObservationStore(path)
+        monkeypatch.setattr(run_mod, "SpotObservationStore", lambda path: store)
+        monkeypatch.setattr(store, "add", Mock(side_effect=error))
+        monkeypatch.setattr(store, "close", Mock(wraps=store.close))
+
+    with run_mod._spot_recorder(path, "g4dn.xlarge", None, "run") as record:
+        record(REGION, run_mod.SpotObservation(T0, True, "launch"))
+    assert "not persisted (disk unavailable)" in capsys.readouterr().err
+    if failure == "write":
+        store.close.assert_called_once_with()
+
+
 def _cp(returncode: int, stdout: str = "") -> SimpleNamespace:
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
 
@@ -472,7 +488,7 @@ class TestSkyRunner:
         out = _loop(dyn, self._runner(run_fn, launch_fn), clock, poll_seconds=1200)
         assert len(launches) == 1
         assert polls[-1] == dyn.constraints.deadline_utc
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
         assert out.segments == [(REGION, mode.value, T0 + timedelta(seconds=20), None)]
         assert DynamicEventType.PREEMPT not in _types(dyn)
 
@@ -529,42 +545,25 @@ class TestSkyRunner:
             assert commands == []
 
 
-def test_execute_dynamic_run_exit_codes(monkeypatch) -> None:
-    job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+@pytest.mark.parametrize(("status", "duration_hours", "deadline_hours", "expected"), [
+    (SkyStatus.SUCCEEDED, 1, 10, (0, "completed")),
+    (SkyStatus.RUNNING, 10, 1, (1, "deadline_expired")),
+])
+def test_execute_dynamic_run_exit_codes(monkeypatch, status, duration_hours, deadline_hours, expected):
+    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedJob)
     clock = FakeClock(T0)
-
-    class ScriptedRun(DynamicJob):
-        def decide(self, state):  # type: ignore[override]
-            return _spot_decision()
-
-    monkeypatch.setattr(run_mod, "DynamicJob", ScriptedRun)
-
-    ok = run_mod._execute_dynamic_run(
-        job,
-        _constraints(10.0),
+    outcome = run_mod._execute_dynamic_run(
+        JobSpec(gpu_type="A100", duration_hours=duration_hours),
+        _constraints(deadline_hours),
         _regions(),
-        FakeRunner([True], [[SkyStatus.SUCCEEDED]]),  # type: ignore[arg-type]
+        FakeRunner([True], [[status]]),  # type: ignore[arg-type]
         None,  # type: ignore[arg-type]
         poll_seconds=900.0,
         idle_tick_hours=1.0,
         clock=clock,
         sleep=clock.sleep,
     )
-    assert ok.exit_code == 0 and ok.status == "completed"
-
-    clock = FakeClock(T0)
-    late = run_mod._execute_dynamic_run(
-        JobSpec(gpu_type="A100", gpu_count=1, duration_hours=10.0),
-        _constraints(1.0),
-        _regions(),
-        FakeRunner([True], [[SkyStatus.RUNNING]]),  # type: ignore[arg-type]
-        None,  # type: ignore[arg-type]
-        poll_seconds=900.0,
-        idle_tick_hours=1.0,
-        clock=clock,
-        sleep=clock.sleep,
-    )
-    assert late.exit_code == 1 and late.status == "deadline_expired"
+    assert (outcome.exit_code, outcome.status) == expected
 
 
 class TestBudgetVsDeadlineMessages:
@@ -594,18 +593,6 @@ def test_runtime_estimate_exhausted_does_not_complete_running_job() -> None:
     assert out.handle is None
     assert runner.torn_down == runner.launched
     assert dyn.finalize(out.state).deadline_met
-
-
-def test_running_job_past_estimate_reaches_deadline_without_false_success() -> None:
-    job = JobSpec(gpu_type="A100", duration_hours=0.25)
-    dyn = ScriptedJob(job, _constraints(1.0), _regions(), [], simulate_preemption=False)
-    runner = FakeRunner([True], [[SkyStatus.RUNNING]])
-    out = _loop(dyn, runner, FakeClock(T0))
-    assert out.state.progress_hours >= job.duration_hours
-    assert not dyn.completed
-    assert not dyn.finalize(out.state).deadline_met
-    assert out.handle is not None
-    assert DynamicEventType.COMPLETE not in _types(dyn)
 
 
 @pytest.mark.parametrize("missing", [None, "mapping", "response"])
@@ -679,7 +666,7 @@ def test_dynamic_launch_crossing_deadline_keeps_segment_end_open():
     outcome = _loop(dyn, runner, clock)
     assert outcome.status == "deadline_expired"
     assert outcome.segments == [(REGION, "spot", T0 + timedelta(seconds=3700), None)]
-    assert not outcome.segments_complete
+    assert run_mod.observed_duration_hours(outcome.segments) is None
 
 
 @pytest.mark.parametrize(("finish_offset", "expected"), [
@@ -774,7 +761,7 @@ def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(
     assert outcome.status == ("interrupted" if interrupt == "idle" else "completed")
     assert outcome.exit_code == (0 if interrupt in {"estimator_failure", "planner_failure"} else 130)
     assert outcome.segments == [(REGION, "spot", T0, T0 + timedelta(minutes=15))]
-    assert outcome.segments_complete and outcome.totals.duration_hours == 0.25
+    assert run_mod.observed_duration_hours(outcome.segments) is not None and outcome.totals.duration_hours == 0.25
     assert outcome.totals.co2_kg is None
     if interrupt in {"estimator_failure", "estimator_interrupt"}:
         assert outcome.totals.cost_usd is None

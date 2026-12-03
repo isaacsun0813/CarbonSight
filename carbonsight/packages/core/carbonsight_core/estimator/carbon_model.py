@@ -163,25 +163,24 @@ class JobCarbonEstimator:
         self,
         watttime_regions: list[tuple[str, float]],
         client: Any = None,
-    ) -> float:
-        """Weighted average forecast MOER (lb CO₂/MWh) across WattTime mixture regions."""
-        if not watttime_regions:
-            return 0.0
+    ) -> tuple[float, bool]:
         total = 0.0
-        wt = self._watt_time
+        available = any(weight > 0 for _, weight in watttime_regions)
         for region, weight in watttime_regions:
+            if weight == 0:
+                continue
             try:
-                data = wt.get_forecast(region, horizon_hours=1, client=client)
-                points = data.get("data", [])
-                if points:
-                    total += weight * float(points[0].get("value", 0))
-                else:
-                    total += weight * 400.0  # fallback default lb/MWh
+                data = self._watt_time.get_forecast(region, horizon_hours=1, client=client)
+                value = float(data["data"][0]["value"])
+                if not isfinite(value):
+                    raise ValueError("invalid forecast value")
             except WattTimeError:
                 raise
             except Exception:
-                total += weight * 400.0
-        return total
+                value = 400.0
+                available = False
+            total += weight * value
+        return total, available
 
     def estimate_region(
         self,
@@ -203,13 +202,15 @@ class JobCarbonEstimator:
         """
         if moer_override is not None:
             moer_lb = moer_override
+            carbon_available = isfinite(moer_override)
         else:
             try:
-                moer_lb = self._weighted_forecast_moer_lb_per_mwh(watttime_regions, None)
+                moer_lb, carbon_available = self._weighted_forecast_moer_lb_per_mwh(watttime_regions, None)
             except WattTimeError as e:
                 if SUPPORTED_MOER_UNIT in str(e).lower() or "unit" in str(e).lower():
                     raise
                 moer_lb = 400.0
+                carbon_available = False
 
         if energy_samples_mwh is None:
             energy_samples_mwh = self.sample_energy_mwh(job, rng)
@@ -235,6 +236,7 @@ class JobCarbonEstimator:
             expected_co2_kg_mean=mean_kg,
             expected_co2_kg_p10=p10,
             expected_co2_kg_p90=p90,
+            carbon_available=carbon_available,
             mapping_confidence=mapping_confidence,
             notes=list(cost.notes) + gpu_power_notes(job) + ([] if job.has_duration_estimate else ["estimate:one_hour_comparison; runtime unknown"]),
         )

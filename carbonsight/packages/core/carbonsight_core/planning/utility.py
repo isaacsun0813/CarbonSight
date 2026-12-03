@@ -23,12 +23,14 @@ def estimate_window_carbon_kg(
     forecast_points: list[dict],
     start_utc: datetime,
     finish_utc: datetime,
+    *,
+    period_seconds: float | None = None,
 ) -> tuple[float, float]:
     """Return IT operational carbon and time-weighted MOER for [start, finish]."""
     duration_hours = (finish_utc - start_utc).total_seconds() / 3600.0
     if duration_hours <= 0:
         return 0.0, 0.0
-    moer_lb = time_weighted_moer(forecast_points, start_utc, finish_utc)
+    moer_lb = time_weighted_moer(forecast_points, start_utc, finish_utc, period_seconds=period_seconds)
     energy_mwh = it_mwh_for_duration(job, duration_hours)
     carbon_kg = moer_lb * energy_mwh * LB_TO_KG
     return carbon_kg, moer_lb

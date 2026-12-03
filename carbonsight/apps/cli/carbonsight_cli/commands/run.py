@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -47,7 +48,6 @@ from carbonsight_core.estimator.carbon_model import (
     ObservedTotals,
     observed_duration_hours,
 )
-from carbonsight_core.estimator.pricing import estimate_cost_usd
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.planning import (
@@ -74,11 +74,11 @@ from carbonsight_core.planning.survival import (
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.scheduler import pick_lowest_carbon_start
 from carbonsight_core.spot_history import SpotObservationStore, StoredObservation
-from carbonsight_core.tracking import RunLedger, RunRecord
+from carbonsight_core.tracking import RunLedger
 from carbonsight_core.watttime import WattTimeClient, WattTimeError
 
 from carbonsight_cli.commands.job_setup import (
-    carbonsight_block_from_yaml,
+    carbonsight_block_from_task,
     ensure_job_inputs,
     load_config,
     load_job_spec,
@@ -92,20 +92,18 @@ from carbonsight_cli.commands.job_setup import (
     strip_carbonsight_only_yaml_keys,
 )
 
-BASELINE_REGION = "us-east-1"
 MAX_ORDINARY_SPOT_REGIONS = 5
 
 
 def _echo_dynamic_plan(
-    dyn, *, title: str = "Dynamic plan (advisory simulation)", show_totals: bool = True,
+    dyn: DynamicPlanResult, *, title: str = "Dynamic plan (advisory simulation)", show_totals: bool = True,
 ) -> None:
     """Print concise dynamic plan trajectory using deterministic expected IT power."""
     typer.echo(f"\n{title}:")
     typer.echo(f"  Deadline met: {dyn.deadline_met}")
     if show_totals:
-        typer.echo(
-            f"  Cost: ${dyn.total_cost_usd:.2f}  IT carbon (planner): {dyn.total_carbon_kg:.2f}kg"
-        )
+        carbon = f"{dyn.total_carbon_kg:.2f}kg" if dyn.forecast_coverage_complete else "unavailable"
+        typer.echo(f"  Cost: ${dyn.total_cost_usd:.2f}  IT carbon (planner): {carbon}")
         if not dyn.carbon_budget_met:
             typer.echo("  Carbon budget exceeded")
     if dyn.initial_launch:
@@ -153,16 +151,8 @@ def patch_sky_yaml_with_cloud_region(
     force_on_demand: bool = False,
 ) -> str:
     """Inject resources.infra (cloud/region) into SkyPilot YAML; return SkyPilot-ready text."""
-    data = yaml.safe_load(yaml_path.read_text()) or {}
-    if "resources" not in data:
-        data["resources"] = {}
-    _apply_cloud_region_to_resources(
-        data["resources"], cloud, region, use_spot=use_spot, force_on_demand=force_on_demand,
-    )
-    return yaml.dump(
-        strip_carbonsight_only_yaml_keys(data),
-        default_flow_style=False,
-        sort_keys=False,
+    return build_patched_yaml_text(
+        yaml_path, cloud, region, use_spot=use_spot, force_on_demand=force_on_demand,
     )
 
 
@@ -236,7 +226,7 @@ def launch_skypilot_with_patched_yaml(
 
 
 def build_patched_yaml_text(
-    yaml_path: Path,
+    task: Path | dict,
     cloud: str,
     region: str,
     *,
@@ -245,17 +235,13 @@ def build_patched_yaml_text(
     force_on_demand: bool = False,
 ) -> str:
     """SkyPilot-ready YAML text for one launch: cloud/region, spot flag, optional checkpoint patch."""
-    if ckpt_patch is None:
-        return patch_sky_yaml_with_cloud_region(
-            yaml_path, cloud, region, use_spot=use_spot, force_on_demand=force_on_demand,
-        )
-    data = yaml.safe_load(yaml_path.read_text()) or {}
-    if "resources" not in data:
-        data["resources"] = {}
+    data = dict(task) if isinstance(task, dict) else (yaml.safe_load(task.read_text()) or {})
+    data["resources"] = dict(data.get("resources") or {})
     _apply_cloud_region_to_resources(
         data["resources"], cloud, region, use_spot=use_spot, force_on_demand=force_on_demand,
     )
-    data = apply_checkpoint_patch_to_yaml(data, ckpt_patch)
+    if ckpt_patch is not None:
+        data = apply_checkpoint_patch_to_yaml(data, ckpt_patch)
     return yaml.dump(
         strip_carbonsight_only_yaml_keys(data),
         default_flow_style=False,
@@ -526,10 +512,6 @@ class ExecutionResult:
     duration_basis: str | None = None
     detail: str = ""
 
-    @property
-    def segments_complete(self) -> bool:
-        return not self.segments or observed_duration_hours(self.segments) is not None
-
 
 @dataclass(slots=True)
 class DynamicLoopOutcome(ExecutionResult):
@@ -552,6 +534,33 @@ def _probe_once(prober: Prober, region: str) -> bool | None:
     return result.available
 
 
+@contextmanager
+def _spot_recorder(
+    path: Path, instance_type: str, advisor_bands: Mapping[str, int] | None, run_id: str | None,
+) -> Iterator[Callable[[str, SpotObservation], None]]:
+    with ExitStack() as stack:
+        store = None
+        if instance_type:
+            try:
+                store = stack.enter_context(SpotObservationStore(path))
+            except (sqlite3.Error, OSError) as err:
+                typer.echo(f"Warning: spot history not persisted ({err}).", err=True)
+
+        def record(region: str, obs: SpotObservation) -> None:
+            if store is None:
+                return
+            try:
+                store.add(StoredObservation(
+                    observed_utc=obs.time_utc, region=region, instance_type=instance_type,
+                    available=obs.available, source=obs.source, run_id=run_id,
+                    advisor_band=(advisor_bands or {}).get(region),
+                ))
+            except sqlite3.Error as err:
+                typer.echo(f"Warning: {obs.source} observation not persisted ({err}).", err=True)
+
+        yield record
+
+
 def _probe_before_plan(
     prober: Prober,
     regions: Sequence[str],
@@ -561,6 +570,7 @@ def _probe_before_plan(
     instance_type: str,
     advisor_bands: Mapping[str, int] | None,
     now: datetime,
+    run_id: str | None = None,
 ) -> None:
     """
     One AWS probe per region, run once just before planning.
@@ -568,35 +578,14 @@ def _probe_before_plan(
     Results are appended to ``history`` (so the advisory simulation and the real loop both see
     them) and saved to the local store with the advisor band, like any other observation.
     """
-    store: SpotObservationStore | None = None
-    try:
-        store = SpotObservationStore(store_path)
-    except (sqlite3.Error, OSError) as err:
-        typer.echo(f"Warning: spot history not persisted ({err}).", err=True)
-    try:
+    with _spot_recorder(store_path, instance_type, advisor_bands, run_id) as record:
         for region in regions:
             available = _probe_once(prober, region)
             if available is None:
                 continue
             obs = SpotObservation(now, available, "probe")
             history.setdefault(region, []).append(obs)
-            if store is not None:
-                try:
-                    store.add(
-                        StoredObservation(
-                            observed_utc=now,
-                            region=region,
-                            instance_type=instance_type,
-                            available=available,
-                            source="probe",
-                            advisor_band=(advisor_bands or {}).get(region),
-                        )
-                    )
-                except sqlite3.Error as err:
-                    typer.echo(f"Warning: probe not persisted ({err}).", err=True)
-    finally:
-        if store is not None:
-            store.close()
+            record(region, obs)
 
 
 def _make_prober(config: Config, gpu_type: str, instance_type: str) -> Prober | None:
@@ -901,8 +890,7 @@ def _execute_dynamic_run(
         and result.total_carbon_kg > constraints.carbon_budget_kg
     ):
         typer.echo(
-            f"Warning: planner IT carbon {result.total_carbon_kg:.2f}kg exceeds budget "
-            f"{constraints.carbon_budget_kg:.2f}kg.",
+            f"Warning: the planner projects IT carbon above the {constraints.carbon_budget_kg:.2f}kg budget.",
             err=True,
         )
     return outcome
@@ -1061,9 +1049,7 @@ def _pick_region_with_dynamic_plan(
         raise typer.Exit(1)
     if not dyn.carbon_budget_met:
         typer.echo(
-            f"Dynamic plan: finishes before finish-by but planner IT carbon "
-            f"{dyn.total_carbon_kg:.2f}kg exceeds the budget "
-            f"{constraints.carbon_budget_kg:.2f}kg.",
+            f"Dynamic plan: projected IT carbon exceeds the budget of {constraints.carbon_budget_kg:.2f}kg.",
             err=True,
         )
         raise typer.Exit(1)
@@ -1075,12 +1061,13 @@ def _pick_region_with_dynamic_plan(
         typer.echo(f"No estimate row for planned region {region}.", err=True)
         raise typer.Exit(1)
 
+    plan_carbon = f"{dyn.total_carbon_kg:.2f}kg" if dyn.forecast_coverage_complete else "unavailable"
+    ranking_carbon = f"{best.expected_co2_kg_mean:.2f}kg" if best.carbon_available else "unavailable"
     typer.echo(
         f"\nChosen (dynamic): aws/{region}  "
         f"mode={dyn.initial_launch.mode.value}  "
         f"finish-by={effective_finish_by.isoformat()}" + (
-            f"  planner IT CO2={dyn.total_carbon_kg:.2f}kg  "
-            f"ranking IT CO2 mean={best.expected_co2_kg_mean:.2f}kg" if modeled else ""
+            f"  planner IT CO2={plan_carbon}  ranking IT CO2 mean={ranking_carbon}" if modeled else ""
         )
     )
     return region, use_spot, best, dyn
@@ -1099,9 +1086,10 @@ def _pick_static_region(
     if best is None:
         typer.echo("No region selected.", err=True)
         raise typer.Exit(1)
+    ranking_carbon = f"{best.expected_co2_kg_mean:.2f}kg" if best.carbon_available else "unavailable"
     typer.echo(
         f"\nChosen: {best.cloud}/{best.cloud_region}" + (
-            f"  IT CO2 mean (ranking)={best.expected_co2_kg_mean:.2f}kg  "
+            f"  IT CO2 mean (ranking)={ranking_carbon}  "
             f"Cost=${best.expected_cost_usd:.2f}  Confidence={best.mapping_confidence:.2f}"
             if show_totals else ""
         )
@@ -1181,6 +1169,10 @@ class LaunchOptions:
     sleep: Sleep | None = None
     probe_before_plan: bool = False
 
+    @property
+    def executing(self) -> bool:
+        return not (self.dry_run or self.no_exec or self.validate_sky or self.sky_smoke)
+
 
 @dataclass
 class _LaunchContext:
@@ -1191,16 +1183,20 @@ class _LaunchContext:
     """
 
     yaml_path: Path
+    task: dict
     options: LaunchOptions
     db_path: Path
     job: JobSpec
     config: Config
     watt_time: WattTimeClient
     registry: Registry
-    estimates: list[EstimateResult]
+    ranking: AwsRegionRankingService
+    explicit_region: str | None
     effective_finish_by: datetime | None
     effective_carbon_budget: float | None
     effective_carbon_price: float
+    estimates: list[EstimateResult] = field(default_factory=list)
+    dynamic_plan: DynamicPlanResult | None = None
     cloud: str = "aws"
     region: str = ""
     best: EstimateResult | None = None
@@ -1214,12 +1210,11 @@ class _LaunchContext:
     spot_instance_type: str = ""
     ordinary_spot_regions: list[str] = field(default_factory=list)
     ckpt_patch: CheckpointYamlPatch | None = None
-    patched: str = ""
 
     def _patched_yaml_for_launch(self, region: str, spot: bool) -> str:
         """SkyPilot YAML for one dynamic-loop launch in ``region``."""
         return build_patched_yaml_text(
-            self.yaml_path,
+            self.task,
             self.cloud,
             region,
             use_spot=spot,
@@ -1228,8 +1223,8 @@ class _LaunchContext:
         )
 
 
-def _explicit_aws_region(yaml_path: Path) -> str | None:
-    resources = (yaml.safe_load(yaml_path.read_text()) or {}).get("resources") or {}
+def _explicit_aws_region(task: dict) -> str | None:
+    resources = task.get("resources") or {}
     if not isinstance(resources, dict) or {"ordered", "any_of"} & resources.keys():
         typer.echo("Error: CarbonSight requires one SkyPilot resources mapping without ordered or any_of.", err=True)
         raise typer.Exit(1)
@@ -1262,18 +1257,19 @@ def _explicit_aws_region(yaml_path: Path) -> str | None:
 
 
 def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchContext:
-    """Validate inputs, load the job and registry, and collect region estimates."""
+    """Validate inputs and construct the provider clients used at launch."""
     if options.poll_seconds <= 0 or options.idle_tick_hours <= 0:
         typer.echo("Error: --poll-seconds and --idle-tick-hours must be positive.", err=True)
         raise typer.Exit(1)
 
     ensure_job_inputs(yaml_path, options.gpu_util)
-    explicit_region = _explicit_aws_region(yaml_path)
+    task = yaml.safe_load(yaml_path.read_text()) or {}
+    explicit_region = _explicit_aws_region(task)
 
     job = load_job_spec(
-        yaml_path, gpu_util=options.gpu_util, nvidia_smi=options.nvidia_smi
+        yaml_path, gpu_util=options.gpu_util, nvidia_smi=options.nvidia_smi, task=task,
     )
-    carbonsight_block = carbonsight_block_from_yaml(yaml_path)
+    carbonsight_block = carbonsight_block_from_task(task)
     effective_finish_by = resolve_finish_by(
         options.finish_by, yaml_path, carbonsight_block=carbonsight_block,
     )
@@ -1301,31 +1297,6 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         enabled_regions_provider=enabled_regions_provider,
     )
 
-    def _skip(region_code: str, reason: str) -> None:
-        typer.echo(f"  Skipping {region_code}: {reason}", err=True)
-
-    def _estimate_warn(region_code: str, err: BaseException) -> None:
-        typer.echo(f"  Warning {region_code}: {err}", err=True)
-
-    estimates = ranking.collect_estimates(
-        job,
-        use_spot=options.use_spot,
-        on_region_skip=_skip,
-        on_estimate_error=_estimate_warn,
-    )
-    if explicit_region is not None:
-        estimates = [row for row in estimates if row.cloud_region == explicit_region]
-        if not estimates:
-            typer.echo(f"No eligible estimate for the pinned AWS region {explicit_region}.", err=True)
-            raise typer.Exit(1)
-
-    if not estimates:
-        typer.echo(
-            "No regions available after enabled-region, quota, availability, and WattTime checks.",
-            err=True,
-        )
-        raise typer.Exit(1)
-
     effective_carbon_budget = resolve_carbon_budget_kg(
         options.carbon_budget_kg, yaml_path, carbonsight_block=carbonsight_block,
     )
@@ -1335,20 +1306,49 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 
     return _LaunchContext(
         yaml_path=yaml_path,
+        task=task,
         options=options,
         db_path=_resolve_db_path(options.db_path),
         job=job,
         config=config,
         watt_time=watt_time,
         registry=reg,
-        estimates=estimates,
+        ranking=ranking,
+        explicit_region=explicit_region,
         effective_finish_by=effective_finish_by,
         effective_carbon_budget=effective_carbon_budget,
         effective_carbon_price=effective_carbon_price,
         use_spot=options.use_spot,
         managed=options.managed,
-        spot_instance_type=aws_instance_type_for_gpu(job.gpu_type) or "",
+        spot_instance_type=job.instance_type or aws_instance_type_for_gpu(job.gpu_type) or "",
     )
+
+
+def _collect_launch_estimates(ctx: _LaunchContext) -> None:
+    def _skip(region_code: str, reason: str) -> None:
+        typer.echo(f"  Skipping {region_code}: {reason}", err=True)
+
+    def _estimate_warn(region_code: str, err: BaseException) -> None:
+        typer.echo(f"  Warning {region_code}: {err}", err=True)
+
+    estimates = ctx.ranking.collect_estimates(
+        ctx.job,
+        use_spot=ctx.options.use_spot,
+        region_pin=ctx.explicit_region,
+        on_region_skip=_skip,
+        on_estimate_error=_estimate_warn,
+    )
+    if not estimates and ctx.explicit_region is not None:
+        typer.echo(f"No eligible estimate for the pinned AWS region {ctx.explicit_region}.", err=True)
+        raise typer.Exit(1)
+
+    if not estimates:
+        typer.echo(
+            "No regions available after enabled-region, quota, availability, and WattTime checks.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    ctx.estimates = estimates
 
 
 def _select_region(ctx: _LaunchContext) -> None:
@@ -1367,7 +1367,7 @@ def _select_region(ctx: _LaunchContext) -> None:
             ctx.watt_time,
             ctx.job,
             ctx.estimates,
-            now_utc=datetime.now(UTC),
+            now_utc=options.clock() if options.clock else datetime.now(UTC),
             effective_finish_by=ctx.effective_finish_by,
             effective_carbon_budget=ctx.effective_carbon_budget,
             effective_carbon_price=ctx.effective_carbon_price,
@@ -1381,12 +1381,8 @@ def _select_region(ctx: _LaunchContext) -> None:
             ctx.db_path, candidate_regions, ctx.spot_instance_type,
         )
         ctx.advisor_bands = _load_advisor_bands(ctx.spot_instance_type, candidate_regions)
-        # Real AWS probes only when this run will actually launch (not dry-run/validate/smoke).
-        launching = not (
-            options.dry_run or options.no_exec or options.validate_sky or options.sky_smoke
-        )
         prober: Prober | None = None
-        if launching and not unavailable and options.use_spot and options.probe_before_plan:
+        if options.executing and not unavailable and options.use_spot and options.probe_before_plan:
             prober = _make_prober(ctx.config, ctx.job.gpu_type, ctx.spot_instance_type)
         if prober is not None:
             _probe_before_plan(
@@ -1396,9 +1392,10 @@ def _select_region(ctx: _LaunchContext) -> None:
                 store_path=ctx.db_path,
                 instance_type=ctx.spot_instance_type,
                 advisor_bands=ctx.advisor_bands,
-                now=datetime.now(UTC),
+                now=options.clock() if options.clock else datetime.now(UTC),
+                run_id=ctx.run_id,
             )
-        region, use_spot, best, _dyn = _pick_region_with_dynamic_plan(
+        region, use_spot, best, ctx.dynamic_plan = _pick_region_with_dynamic_plan(
             ctx.job,
             ctx.estimates,
             plan_constraints,
@@ -1413,8 +1410,7 @@ def _select_region(ctx: _LaunchContext) -> None:
         ctx.best = best
     else:
         if ctx.use_spot and not options.sky_smoke and len(ctx.estimates) > 1:
-            preview = options.dry_run or options.no_exec or options.validate_sky
-            ctx.ordinary_spot_regions = _ordered_spot_regions(ctx, fetch_scores=not preview)[
+            ctx.ordinary_spot_regions = _ordered_spot_regions(ctx, fetch_scores=options.executing)[
                 :MAX_ORDINARY_SPOT_REGIONS
             ]
         cloud, region, best = _pick_static_region(
@@ -1432,40 +1428,20 @@ def _select_region(ctx: _LaunchContext) -> None:
             )
 
 
-def _record_run(ctx: _LaunchContext) -> None:
-    """Record the pre-launch estimate in the run ledger (before any launch mode)."""
-    if aws_job_estimate_unavailable(ctx.job):
-        return
-    if not ctx.job.has_duration_estimate:
-        typer.echo("Runtime unknown: skipping job-total ledger estimates.", err=True)
-        return
+def _record_plan(ctx: _LaunchContext, ledger: RunLedger) -> None:
     best = ctx.best
-    assert best is not None  # set by _select_region
-    job = ctx.job
-    baseline_cost = estimate_cost_usd(
-        job.gpu_type, job.gpu_count, job.duration_hours, BASELINE_REGION, use_spot=ctx.use_spot,
-    )
-    baseline_est = next(
-        (e for e in ctx.estimates if e.cloud_region == BASELINE_REGION),
-        None,
-    )
-    baseline_co2 = baseline_est.expected_co2_kg_mean if baseline_est else best.expected_co2_kg_mean
-
-    rec = RunRecord(
-        run_id=ctx.run_id,
-        created_utc=datetime.now(UTC),
-        cloud_region=ctx.region,
-        gpu_type=job.gpu_type,
-        gpu_count=job.gpu_count,
-        duration_hours=job.duration_hours,
-        use_spot=ctx.use_spot,
-        baseline_region=BASELINE_REGION,
-        estimated_co2_kg=best.expected_co2_kg_mean,
-        baseline_co2_kg=baseline_co2,
-        estimated_cost_usd=best.expected_cost_usd,
-        baseline_cost_usd=baseline_cost,
-    )
-    RunLedger(ctx.db_path).record(rec)
+    assert best is not None
+    cost = carbon = None
+    if ctx.job.has_duration_estimate and aws_job_estimate_unavailable(ctx.job) is None:
+        if ctx.dynamic_plan is not None:
+            cost = ctx.dynamic_plan.total_cost_usd
+            if ctx.dynamic_plan.forecast_coverage_complete:
+                carbon = ctx.dynamic_plan.total_carbon_kg
+        else:
+            cost = best.expected_cost_usd
+            carbon = best.expected_co2_kg_mean if best.carbon_available else None
+    if not ledger.plan(ctx.run_id, region=ctx.region, use_spot=ctx.use_spot, cost_usd=cost, co2_kg=carbon):
+        raise RuntimeError(f"Run {ctx.run_id} is no longer awaiting its plan")
 
 
 def _build_checkpoint_patch(ctx: _LaunchContext) -> None:
@@ -1474,7 +1450,7 @@ def _build_checkpoint_patch(ctx: _LaunchContext) -> None:
     if not options.checkpoint:
         return
     yaml_path = ctx.yaml_path
-    raw = yaml.safe_load(yaml_path.read_text()) or {}
+    raw = ctx.task
     script_source = ""
     if options.script_path and options.script_path.is_file():
         script_source = options.script_path.read_text()
@@ -1535,39 +1511,12 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
         run_id=ctx.run_id,
         yes=options.yes,
     )
-    observation_store: SpotObservationStore | None = None
-    try:
-        if ctx.spot_instance_type:
-            try:
-                observation_store = SpotObservationStore(ctx.db_path)
-            except (sqlite3.Error, OSError) as err:
-                typer.echo(
-                    f"Warning: spot history not persisted ({err}).", err=True,
-                )
-
-        def _persist_observation(obs_region: str, obs: SpotObservation) -> None:
-            if observation_store is None:
-                return
-            try:
-                observation_store.add(
-                    StoredObservation(
-                        observed_utc=obs.time_utc,
-                        region=obs_region,
-                        instance_type=ctx.spot_instance_type,
-                        available=obs.available,
-                        source=obs.source,
-                        run_id=ctx.run_id,
-                        advisor_band=(ctx.advisor_bands or {}).get(obs_region),
-                    )
-                )
-            except sqlite3.Error as err:
-                typer.echo(f"Warning: could not persist spot observation ({err}).", err=True)
-
+    with _spot_recorder(ctx.db_path, ctx.spot_instance_type, ctx.advisor_bands, ctx.run_id) as record:
         spot_regions = (
             _ordered_spot_regions(ctx, {region.cloud_region for region in ctx.region_inputs})
             if options.use_spot else None
         )
-        outcome = _execute_dynamic_run(
+        return _execute_dynamic_run(
             ctx.job,
             ctx.plan_constraints,
             ctx.region_inputs,
@@ -1578,21 +1527,17 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
             clock=options.clock or (lambda: datetime.now(UTC)),
             sleep=options.sleep or time.sleep,
             observations=ctx.spot_history,
-            on_observation=_persist_observation,
+            on_observation=record,
             spot_regions=spot_regions,
             advisor_bands=ctx.advisor_bands,
         )
-    finally:
-        if observation_store is not None:
-            observation_store.close()
-    return outcome
 
 
 def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
     """Patch the YAML and run the selected launch mode (or a non-launch exit)."""
     options = ctx.options
     patched = build_patched_yaml_text(
-        ctx.yaml_path, ctx.cloud, ctx.region, use_spot=ctx.use_spot, ckpt_patch=ctx.ckpt_patch,
+        ctx.task, ctx.cloud, ctx.region, use_spot=ctx.use_spot, ckpt_patch=ctx.ckpt_patch,
         force_on_demand=not options.use_spot,
     )
     ordered_regions = ctx.ordinary_spot_regions
@@ -1603,7 +1548,6 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
             {"infra": f"{ctx.cloud}/{region}"} for region in ordered_regions
         ]
         patched = yaml.safe_dump(data, sort_keys=False)
-    ctx.patched = patched
     sky_cwd = ctx.yaml_path.parent.resolve()
 
     if options.dry_run:
@@ -1786,7 +1730,7 @@ def _require_sky_observations(*, status_required: bool) -> None:
 
 def _require_launch_capabilities(ctx: _LaunchContext) -> None:
     options = ctx.options
-    if options.dry_run or options.no_exec or options.validate_sky or options.sky_smoke:
+    if not options.executing:
         return
     _require_sky_cli()
     managed = ctx.effective_finish_by is None and (ctx.managed or (ctx.use_spot and options.checkpoint))
@@ -1796,23 +1740,48 @@ def _require_launch_capabilities(ctx: _LaunchContext) -> None:
         )
 
 
-def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
-    """Shared implementation for ``run`` and ``train``.
-
-    With a finish-by deadline the launch is an event loop (``_execute_dynamic_run``); ``clock``
-    and ``sleep`` default to wall-clock time and are injectable for tests.
-    """
-    ctx = _prepare_launch_context(yaml_path, options)
+def _plan_and_dispatch(ctx: _LaunchContext, ledger: RunLedger | None = None) -> ExecutionResult | None:
+    _collect_launch_estimates(ctx)
     _require_launch_capabilities(ctx)
     _select_region(ctx)
-    _record_run(ctx)
+    if ledger is not None:
+        _record_plan(ctx, ledger)
     _build_checkpoint_patch(ctx)
-    outcome = _dispatch_launch(ctx)
-    if outcome is not None:
-        if outcome.interrupted:
-            raise typer.Exit(130)
-        if outcome.exit_code != 0:
-            raise typer.Exit(outcome.exit_code)
+    return _dispatch_launch(ctx)
+
+
+def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
+    """Shared launch entry point for `run` and `train --launch`."""
+    ctx = _prepare_launch_context(yaml_path, options)
+    if not options.executing:
+        _plan_and_dispatch(ctx)
+        return
+
+    decision_utc = options.clock() if options.clock else datetime.now(UTC)
+    baseline = ctx.ranking.immediate_on_demand_baseline(ctx.job, decision_utc, region_pin=ctx.explicit_region)
+    with RunLedger(ctx.db_path) as ledger:
+        ledger.start(ctx.run_id, ctx.job, baseline)
+        try:
+            outcome = _plan_and_dispatch(ctx, ledger)
+        except KeyboardInterrupt:
+            ledger.finish(ctx.run_id, status="interrupted", detail="launch planning or setup interrupted")
+            raise
+        except Exception:
+            ledger.finish(ctx.run_id, status="failed", detail="launch planning or setup failed")
+            raise
+
+        assert outcome is not None
+        detail = " ".join(part for part in (outcome.failed, outcome.detail) if part)
+        if outcome.status == "deadline_expired":
+            detail = f"Finish-by deadline reached. {detail}".strip()
+        ledger.finish(
+            ctx.run_id, status=outcome.status, detail=detail, segments=outcome.segments,
+            totals=outcome.totals, duration_basis=outcome.duration_basis,
+        )
+    if outcome.interrupted:
+        raise typer.Exit(130)
+    if outcome.exit_code != 0:
+        raise typer.Exit(outcome.exit_code)
 
 
 def run_cmd(

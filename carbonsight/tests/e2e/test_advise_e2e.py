@@ -1,7 +1,6 @@
 """
 Full-path E2E for ``carbonsight advise``: real subprocess, real YAML, JSON contract.
 
-- **No credentials:** must return valid JSON ``[]`` and exit 0 (matches CLI behavior).
 - **With WattTime credentials:** must return a non-empty list of recommendations with
   expected fields (live registry + forecast). Marked ``@pytest.mark.integration``.
 """
@@ -36,8 +35,8 @@ def _cli_env(repo_root: Path, *, strip_watttime: bool) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root / "packages" / "core") + ":" + str(repo_root / "apps" / "cli")
     if strip_watttime:
-        env.pop("WATTTIME_USERNAME", None)
-        env.pop("WATTTIME_PASSWORD", None)
+        env["WATTTIME_USERNAME"] = ""
+        env["WATTTIME_PASSWORD"] = ""
     return env
 
 
@@ -52,15 +51,15 @@ def _run_advise_json(repo_root: Path, fixture: Path, env: dict[str, str], *, tim
     )
 
 
-def test_advise_without_watttime_returns_empty_json_list(repo_root: Path) -> None:
+def test_advise_without_watttime_fails_with_credential_error(repo_root: Path) -> None:
     """CLI + YAML parse + code path through advise; no HTTP when credentials unset."""
     fixture = repo_root / "tests" / "fixtures" / "train_minimal.yaml"
     assert fixture.is_file()
     env = _cli_env(repo_root, strip_watttime=True)
     result = _run_advise_json(repo_root, fixture, env, timeout=30)
-    assert result.returncode == 0, result.stderr
-    data = json.loads(result.stdout.strip())
-    assert data == []
+    assert result.returncode == 1
+    assert not result.stdout.strip()
+    assert "WATTTIME_USERNAME" in result.stderr
 
 
 @pytest.mark.integration

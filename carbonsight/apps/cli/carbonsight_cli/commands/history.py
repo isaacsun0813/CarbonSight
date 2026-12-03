@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from carbonsight_cli.commands.report import savings_text
+from carbonsight_cli.commands.report import BENCHMARK_LABEL, COMPARISON_NOTE, savings_text
 from carbonsight_cli.commands.run import _resolve_db_path
 
 
@@ -25,7 +25,7 @@ def format_value(value: float | None, unit: str) -> str:
 
 def run_history_table(runs: list[RunRecord]) -> Table:
     table = Table(title=f"Run History ({len(runs)})")
-    for title in ("ID / Date", "Status", "Planned", "Observed", "Immediate on-demand baseline", "Savings"):
+    for title in ("ID / Date", "Status", "Planned", "Execution estimate", "On-demand benchmark", "Estimated difference"):
         table.add_column(title)
     for run in runs:
         planned = "\n".join((
@@ -89,4 +89,6 @@ def history_cmd(
         f"Runs tracked: {summary.n_runs} | Observed completed: {summary.n_completed} | "
         f"Carbon compared: {summary.n_carbon_compared} | Cost compared: {summary.n_cost_compared}"
     )
+    typer.echo(BENCHMARK_LABEL)
+    typer.echo(COMPARISON_NOTE)
     Console().print(run_history_table(runs))
