@@ -147,38 +147,16 @@ def _run(yaml_path: Path, **overrides):
     return run_mod.run_launch(yaml_path, run_mod.LaunchOptions(**kwargs))
 
 
-def test_dry_run_prints_patched_yaml_without_a_run(harness, capsys) -> None:
+@pytest.mark.parametrize("option, message", [
+    ("dry_run", "Patched YAML for SkyPilot (dry run)"),
+    ("no_exec", "Skipping launch (--no-exec)"),
+])
+def test_preview_prints_yaml_without_launch_or_run(harness, capsys, option, message) -> None:
     yaml_path, calls = harness
-    _run(yaml_path, dry_run=True)
-    out = capsys.readouterr().out
-    assert "Patched YAML for SkyPilot (dry run)" in out
+    _run(yaml_path, **{option: True})
+    assert message in capsys.readouterr().out
     assert calls["launches"] == []
     assert not _runs(yaml_path)
-
-
-def test_no_exec_prints_patched_yaml_and_skips_launch(harness, capsys) -> None:
-    yaml_path, calls = harness
-    _run(yaml_path, no_exec=True)
-    out = capsys.readouterr().out
-    assert "Skipping launch (--no-exec)" in out
-    assert calls["launches"] == []
-    assert not _runs(yaml_path)
-
-
-def test_static_launch_happy_path(harness) -> None:
-    yaml_path, calls = harness
-    _run(yaml_path)
-    assert len(calls["launches"]) == 1
-    patched, kwargs = calls["launches"][0]
-    assert yaml.safe_load(patched)["resources"]["infra"] == "aws/eu-north-1"
-    [run] = _runs(yaml_path)
-    assert run.run_id == calls["decision"].run_id
-    assert run.status == "completed"
-    assert run.baseline_hourly_usd == pytest.approx(.53)
-    assert run.baseline_region == "us-east-1"
-    assert run.baseline_forecast_source is None
-    assert run.estimated_cost_usd == 10 and run.actual_cost_usd == 9
-    assert kwargs["cluster_name"] == f"cs-{run.run_id}"
 
 
 @pytest.mark.parametrize("forecast_timeout", [False, True])
@@ -380,22 +358,6 @@ def test_missing_credentials_exits(harness, monkeypatch) -> None:
     assert excinfo.value.exit_code == 1
 
 
-def test_unknown_runtime_preserves_decision_without_prerun_totals(harness, capsys) -> None:
-    yaml_path, calls = harness
-    data = dict(JOB_YAML)
-    del data["duration"]
-    yaml_path.write_text(yaml.safe_dump(data))
-    _run(yaml_path)
-    assert len(calls["launches"]) == 1
-    [run] = _runs(yaml_path)
-    assert run.duration_hours is run.estimated_cost_usd is run.baseline_cost_usd is None
-    assert run.useful_duration_hours == 1
-    assert run.observed_work_baseline_cost_usd == pytest.approx(.53)
-    output = capsys.readouterr()
-    assert "Runtime unknown" in output.err
-    assert "vs estimate:" not in output.out
-
-
 def test_deadline_without_runtime_fails_before_aws_calls(harness, monkeypatch) -> None:
     from datetime import UTC, datetime
 
@@ -444,25 +406,16 @@ def test_probe_cli_requires_opt_in(tmp_path, monkeypatch, command, flags, expect
     ],
 )
 def test_region_selection_only_probes_opted_in_spot_launches(
-    monkeypatch, overrides, expected,
+    harness, monkeypatch, overrides, expected,
 ) -> None:
     from datetime import UTC, datetime
 
     region = "eu-north-1"
-    context = SimpleNamespace(
-        options=run_mod.LaunchOptions(**overrides),
-        effective_finish_by=datetime(2030, 1, 1, tzinfo=UTC),
-        effective_carbon_budget=None,
-        effective_carbon_price=None,
-        registry=None,
-        watt_time=None,
-        job=run_mod.JobSpec(gpu_type="T4"),
-        estimates=[],
-        db_path=None,
-        config=None,
-        run_id="run",
-        spot_instance_type="g4dn.xlarge",
-    )
+    yaml_path, _ = harness
+    context = run_mod._prepare_launch_context(yaml_path, run_mod.LaunchOptions(
+        skip_preflight=True, db_path=yaml_path.parent / "runs.db",
+        finish_by=datetime(2030, 1, 1, tzinfo=UTC), **overrides,
+    ))
     calls = []
     constraints = run_mod.PlanConstraints(
         deadline_utc=context.effective_finish_by,
@@ -641,7 +594,13 @@ def test_train_launch_uses_the_shared_ledger(harness):
     ])
     assert result.exit_code == 0, result.output
     [run] = _runs(yaml_path)
+    assert len(calls["launches"]) == 1
+    assert run.run_id == calls["decision"].run_id
     assert run.status == "completed"
+    assert run.baseline_hourly_usd == pytest.approx(.53)
+    assert run.baseline_region == "us-east-1" and run.baseline_forecast_source is None
+    assert run.estimated_cost_usd == 10 and run.actual_cost_usd == 9
+    assert yaml.safe_load(calls["launches"][0][0])["resources"]["infra"] == "aws/eu-north-1"
     assert run.baseline_cost_usd == pytest.approx(.53)
     assert calls["launches"][0][1]["cluster_name"] == f"cs-{run.run_id}"
 
@@ -833,9 +792,9 @@ def test_ordered_foreground_uses_actual_region_from_structured_status(harness, m
 
 @pytest.mark.parametrize("forecast_samples", [1, 3])
 def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
-    harness, monkeypatch, forecast_samples,
+    harness, monkeypatch, capsys, forecast_samples,
 ):
-    yaml_path, _ = harness
+    yaml_path, calls = harness
     data = dict(JOB_YAML, resources={"accelerators": "T4", "region": "eu-north-1"})
     del data["duration"]
     yaml_path.write_text(yaml.safe_dump(data))
@@ -864,7 +823,8 @@ def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
     _run(yaml_path, use_spot=False, clock=lambda: next(times))
     [row] = _runs(yaml_path)
     assert row.status == "completed" and row.baseline_forecast_source == "WattTime"
-    assert row.baseline_cost_usd is row.baseline_co2_kg is None
+    assert len(calls["launches"]) == 1
+    assert row.duration_hours is row.estimated_cost_usd is row.baseline_cost_usd is row.baseline_co2_kg is None
     assert row.useful_duration_hours == .25
     assert row.observed_work_baseline_cost_usd == pytest.approx(.53 * 1.15 * .25)
     assert (row.observed_work_baseline_co2_kg is not None) == (forecast_samples == 3)
@@ -873,6 +833,9 @@ def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
     assert summary.n_carbon_compared == int(forecast_samples == 3)
     assert summary.n_cost_compared == 1
 
+    output = capsys.readouterr()
+    assert "Runtime unknown" in output.err
+    assert "vs estimate:" not in output.out
 
 @pytest.mark.parametrize("use_spot", [False, True])
 def test_cpu_deadline_plans_an_initial_launch_without_gpu_price(use_spot):
