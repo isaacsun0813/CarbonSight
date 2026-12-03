@@ -512,10 +512,6 @@ class ExecutionResult:
     duration_basis: str | None = None
     detail: str = ""
 
-    @property
-    def segments_complete(self) -> bool:
-        return not self.segments or observed_duration_hours(self.segments) is not None
-
 
 @dataclass(slots=True)
 class DynamicLoopOutcome(ExecutionResult):

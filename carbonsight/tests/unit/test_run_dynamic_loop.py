@@ -258,7 +258,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed and "cs-abc-1" in out.failed
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
         assert dyn.trackers[REGION].observations == []
         assert out.segments == [(REGION, "spot", None, None)]
 
@@ -285,7 +285,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0), max_unknown_polls=3)
 
         assert out.failed is not None and "job status" in out.failed
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
 
     def test_failed_job_stops_loop(self) -> None:
         job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
@@ -294,7 +294,7 @@ class TestDynamicLoop:
         out = _loop(dyn, runner, FakeClock(T0))
 
         assert out.failed is not None and "job failed" in out.failed
-        assert out.status == "failed" and out.segments_complete
+        assert out.status == "failed" and run_mod.observed_duration_hours(out.segments) is not None
 
     def test_wait_when_nothing_to_launch(self) -> None:
         class WaitingJob(DynamicJob):
@@ -488,7 +488,7 @@ class TestSkyRunner:
         out = _loop(dyn, self._runner(run_fn, launch_fn), clock, poll_seconds=1200)
         assert len(launches) == 1
         assert polls[-1] == dyn.constraints.deadline_utc
-        assert out.status == "unknown" and not out.segments_complete
+        assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
         assert out.segments == [(REGION, mode.value, T0 + timedelta(seconds=20), None)]
         assert DynamicEventType.PREEMPT not in _types(dyn)
 
@@ -666,7 +666,7 @@ def test_dynamic_launch_crossing_deadline_keeps_segment_end_open():
     outcome = _loop(dyn, runner, clock)
     assert outcome.status == "deadline_expired"
     assert outcome.segments == [(REGION, "spot", T0 + timedelta(seconds=3700), None)]
-    assert not outcome.segments_complete
+    assert run_mod.observed_duration_hours(outcome.segments) is None
 
 
 @pytest.mark.parametrize(("finish_offset", "expected"), [
@@ -761,7 +761,7 @@ def test_dynamic_preserves_closed_segments_when_interrupted_or_estimation_fails(
     assert outcome.status == ("interrupted" if interrupt == "idle" else "completed")
     assert outcome.exit_code == (0 if interrupt in {"estimator_failure", "planner_failure"} else 130)
     assert outcome.segments == [(REGION, "spot", T0, T0 + timedelta(minutes=15))]
-    assert outcome.segments_complete and outcome.totals.duration_hours == 0.25
+    assert run_mod.observed_duration_hours(outcome.segments) is not None and outcome.totals.duration_hours == 0.25
     assert outcome.totals.co2_kg is None
     if interrupt in {"estimator_failure", "estimator_interrupt"}:
         assert outcome.totals.cost_usd is None
