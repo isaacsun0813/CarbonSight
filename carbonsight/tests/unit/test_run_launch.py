@@ -389,7 +389,7 @@ def test_region_selection_only_probes_opted_in_spot_launches(
         effective_carbon_price=None,
         registry=None,
         watt_time=None,
-        job=SimpleNamespace(gpu_type="T4"),
+        job=run_mod.JobSpec(gpu_type="T4"),
         estimates=[],
         db_path=None,
         config=None,
@@ -415,3 +415,86 @@ def test_region_selection_only_probes_opted_in_spot_launches(
     )
     run_mod._select_region(context)
     assert calls == expected
+
+
+@pytest.mark.parametrize("accelerators", ["T4:1.0", {"T4": 1.0}])
+def test_integral_decimal_accelerator_count_is_normalized(harness, accelerators):
+    yaml_path, _ = harness
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources={"accelerators": accelerators})))
+    job = job_setup.job_spec_from_sky_yaml(yaml_path)
+    assert (job.gpu_type, job.gpu_count) == ("T4", 1)
+    assert type(job.gpu_count) is int
+
+
+@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": {"T4": 1}}, 2), ({"accelerators": "T4:0.5"}, 1)])
+def test_unmodeled_shapes_keep_resources_in_ordinary_launch(harness, capsys, resources, nodes):
+    yaml_path, calls = harness
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources=resources, num_nodes=nodes)))
+    _run(yaml_path)
+    patched = yaml.safe_load(calls["launches"][0][0])
+    assert patched["num_nodes"] == nodes
+    assert resources.items() <= patched["resources"].items()
+    assert not FakeLedger.records
+    assert "totals unavailable" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("deadline", [False, True])
+@pytest.mark.parametrize("accelerator", ["H100:1", "A100:8"])
+def test_conflicting_gpu_pin_fails_before_launch_or_probe(harness, monkeypatch, deadline, accelerator):
+    yaml_path, calls = harness
+    resources = {"instance_type": "p5.48xlarge", "accelerators": accelerator}
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources=resources)))
+    monkeypatch.setattr(run_mod, "_make_prober", lambda *a: pytest.fail("unexpected probe"))
+    with pytest.raises(typer.Exit) as exc:
+        _run(yaml_path, finish_by="2099-01-01T01:00:00Z" if deadline else None, probe_before_plan=True)
+    assert exc.value.exit_code == 1
+    assert not calls["launches"]
+
+
+def test_known_instance_only_pin(harness):
+    yaml_path, _ = harness
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources={"instance_type": "p5.48xlarge"})))
+    job = job_setup.job_spec_from_sky_yaml(yaml_path)
+    assert (job.gpu_type, job.gpu_count) == ("H100", 8)
+
+
+@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": "T4"}, 2), ({"accelerators": {"T4": 0.5}}, 1)])
+def test_unmodeled_shapes_keep_resources_in_deadline_launch(harness, monkeypatch, resources, nodes):
+    yaml_path, _ = harness
+    yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources=resources, num_nodes=nodes)))
+    finish_by = run_mod.datetime(2099, 1, 1, tzinfo=run_mod.UTC)
+    constraints = run_mod.PlanConstraints(deadline_utc=finish_by, now_utc=run_mod.datetime.now(run_mod.UTC))
+    monkeypatch.setattr(
+        run_mod, "_build_dynamic_plan_inputs",
+        lambda *a, **k: (constraints, [SimpleNamespace(cloud_region="eu-north-1")]),
+    )
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_pick_region_with_dynamic_plan", lambda *a, **k: (
+        "eu-north-1", False, _estimate(), None,
+    ))
+
+    def execute(job, constraints, regions, runner, *args, **kwargs):
+        assert job.num_nodes == nodes
+        patched = yaml.safe_load(runner._yaml_for_launch("eu-north-1", False))
+        assert patched["num_nodes"] == nodes
+        assert resources.items() <= patched["resources"].items()
+        return 0
+
+    monkeypatch.setattr(run_mod, "_execute_dynamic_run", execute)
+    _run(yaml_path, finish_by=finish_by)
+    assert not FakeLedger.records
+
+
+@pytest.mark.parametrize("use_spot", [False, True])
+def test_cpu_deadline_plans_an_initial_launch_without_gpu_price(use_spot):
+    now = run_mod.datetime(2026, 1, 1, tzinfo=run_mod.UTC)
+    deadline = now.replace(hour=4, minute=15)
+    forecast = [{"point_time": now.isoformat(), "value": 100}]
+    job = run_mod.JobSpec(gpu_type="CPU", gpu_count=0, duration_hours=1)
+    constraints = run_mod.PlanConstraints(now_utc=now, deadline_utc=deadline, allow_spot=use_spot)
+    regional = [run_mod.RegionPlanInput("eu-north-1", [("SE", 1)], forecast)]
+    result = run_mod.plan_dynamic_job(job, constraints, regional)
+    assert result.deadline_met
+    assert result.initial_launch is not None
+    assert result.initial_launch.mode is (run_mod.JobMode.SPOT if use_spot else run_mod.JobMode.ON_DEMAND)
+    assert result.events[0].event_type is run_mod.DynamicEventType.LAUNCH

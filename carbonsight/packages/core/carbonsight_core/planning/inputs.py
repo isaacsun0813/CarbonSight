@@ -5,7 +5,7 @@ import math
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.types import PlanConstraints, RegionPlanInput
-from carbonsight_core.watttime import WattTimeClient, WattTimeError
+from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
 
 
 def build_region_plan_inputs(
@@ -26,7 +26,7 @@ def build_region_plan_inputs(
         (constraints.deadline_utc - constraints.now_utc).total_seconds() / 3600.0
         + job.duration_hours
     )
-    horizon_hours = max(1, min(horizon_hours, 72))
+    horizon_hours = max(1, min(horizon_hours, MAX_FORECAST_HOURS))
     allowed = frozenset(region_codes) if region_codes else None
     inputs: list[RegionPlanInput] = []
 

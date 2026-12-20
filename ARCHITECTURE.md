@@ -168,6 +168,25 @@ success and continues monitoring beyond the estimated duration, up to the deadli
 See [research references](papers/README.md) for the distinction between SkyPilot's
 optional estimator and the runtime assumptions in the scheduling papers.
 
+### Immediate on-demand baseline policy
+
+The comparison models the same GPU job running immediately in the cheapest
+eligible on-demand AWS region. Eligibility uses the registry, an explicit region
+pin and any enabled-region, quota and offering checks in use. Quota checks use the pinned shape or the smallest compatible catalog shape,
+and check requested vCPUs when a compatible shape is unavailable. Offering
+checks use the representative instance shape. They cannot establish available
+capacity or account headroom. The price model uses representative per-GPU rates
+and excludes setup, storage, transfers and other billing charges. Equal prices
+are resolved by region code. A region without a grid mapping can still win.
+
+The snapshot keeps the decision time, price source and any captured WattTime
+forecast. Carbon requires valid MOER units, issuance by the decision time and
+coverage from every weighted grid over the comparison window. An unknown
+duration leaves job totals unavailable at decision time. CPU-only, multi-node
+and other unmodeled resource shapes can launch with their original resources,
+with their cost and carbon totals withheld. Deadline placement for CPU-only
+resources uses forecast carbon when GPU prices are unavailable.
+
 ### Dynamic planner (`finish_by`)
 
 When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and after an observed preemption or failed launch re-decides and relaunches (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.

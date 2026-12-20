@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime
 
-from carbonsight_core.estimator.carbon_model import LB_TO_KG, time_weighted_moer
+from carbonsight_core.estimator.carbon_model import LB_TO_KG, it_mwh, time_weighted_moer
 from carbonsight_core.estimator.power_model import expected_it_power_w
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.types import JobMode
@@ -15,7 +15,7 @@ def parse_forecast_utc(ts: str) -> datetime:
 
 def it_mwh_for_duration(job: JobSpec, duration_hours: float) -> float:
     """IT MWh over duration; cooling and other facility overhead are excluded."""
-    return expected_it_power_w(job) * duration_hours / 1_000_000.0
+    return it_mwh(expected_it_power_w(job), duration_hours)
 
 
 def estimate_window_carbon_kg(
@@ -29,8 +29,8 @@ def estimate_window_carbon_kg(
     if duration_hours <= 0:
         return 0.0, 0.0
     moer_lb = time_weighted_moer(forecast_points, start_utc, finish_utc)
-    it_mwh = it_mwh_for_duration(job, duration_hours)
-    carbon_kg = moer_lb * it_mwh * LB_TO_KG
+    energy_mwh = it_mwh_for_duration(job, duration_hours)
+    carbon_kg = moer_lb * energy_mwh * LB_TO_KG
     return carbon_kg, moer_lb
 
 

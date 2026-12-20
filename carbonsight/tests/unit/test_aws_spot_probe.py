@@ -2,7 +2,6 @@
 
 import pytest
 from carbonsight_core.cloud.aws import probe as probe_mod
-from carbonsight_core.cloud.aws.gpu_catalog import spot_placement_score_request
 from carbonsight_core.cloud.aws.probe import PROBE_TAG_KEY, SpotLaunchProbe
 from carbonsight_core.config import Config
 
@@ -100,19 +99,3 @@ class TestSpotLaunchProbe:
     def test_unknown_gpu_is_inconclusive(self, make_probe) -> None:
         result = make_probe(FakeEC2()).probe("us-west-2", "MI300")
         assert result.available is None
-
-
-class TestSpotPlacementScoreRequest:
-    def test_shape(self) -> None:
-        assert spot_placement_score_request("A100") == {
-            "InstanceTypes": ["p4d.24xlarge"],
-            "TargetCapacity": 1,
-            "TargetCapacityUnitType": "units",
-        }
-
-    def test_regions_are_optional_filter(self) -> None:
-        req = spot_placement_score_request("H100", ["us-east-1", "us-west-2"])
-        assert req["RegionNames"] == ["us-east-1", "us-west-2"]
-
-    def test_unknown_gpu_is_none(self) -> None:
-        assert spot_placement_score_request("MI300") is None

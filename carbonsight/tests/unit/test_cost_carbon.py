@@ -10,7 +10,7 @@ import os
 import random
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -228,8 +228,8 @@ class TestMaxCostPremiumCLI:
 # compute_actual_co2 unit tests (M7 + M8)
 # ---------------------------------------------------------------------------
 
-_ACT_START = datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
-_ACT_END = datetime(2024, 1, 1, 1, 0, 0, tzinfo=timezone.utc)  # 1-hour window
+_ACT_START = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
+_ACT_END = datetime(2024, 1, 1, 1, 0, 0, tzinfo=UTC)  # 1-hour window
 _ACT_REGIONS: list[tuple[str, float]] = [("CAISO_NORTH", 1.0)]
 
 
@@ -406,7 +406,7 @@ def test_unknown_runtime_estimates_are_labeled_one_hour_comparisons() -> None:
 
 def test_ranking_reuses_job_energy_samples_across_regions_but_not_requests() -> None:
     registry, wt = MagicMock(), MagicMock()
-    registry.iter_plannable_aws_regions.return_value = [
+    registry.all_regions.return_value = [
         CloudRegionEntry(provider="aws", region_code=region, display_name=region, wt_regions=[(grid, 1.0)])
         for region, grid in [("us-east-1", "clean"), ("eu-north-1", "dirty")]
     ]
@@ -431,4 +431,69 @@ def test_precomputed_energy_samples_must_not_be_empty() -> None:
         JobCarbonEstimator(_mock_wt()).estimate_region(
             _make_job(), "aws", "us-east-1", [("PJM", 1.0)], 1.0,
             moer_override=400.0, energy_samples_mwh=[],
+        )
+
+
+@pytest.mark.parametrize("problem", [None, "coverage", "late", "missing_issuance"])
+def test_immediate_forecast_integrates_two_weighted_grids(problem):
+    t0 = datetime(2026, 1, 1, tzinfo=UTC)
+    start, end = t0 + timedelta(minutes=2), t0 + timedelta(minutes=12)
+    job = _make_job()
+    wt = MagicMock()
+
+    def forecast(region, **kwargs):
+        values = [100, 200, 300] if region == "A" else [500, 400, 300]
+        points = [
+            {"point_time": (t0 + timedelta(minutes=5 * i)).isoformat(), "value": value}
+            for i, value in enumerate(values)
+            if not (problem == "coverage" and region == "B" and i == 1)
+        ]
+        meta = {"units": "lbs_co2_per_mwh", "data_point_period_seconds": 300, "generated_at": t0.isoformat()}
+        if region == "B":
+            if problem == "late":
+                meta["generated_at"] = (start + timedelta(seconds=1)).isoformat()
+            elif problem == "missing_issuance":
+                del meta["generated_at"]
+        return {"data": points, "meta": meta}
+
+    wt.get_forecast.side_effect = forecast
+    estimator = JobCarbonEstimator(wt)
+    mappings = [("A", .25), ("B", .75)]
+    if problem in {"late", "missing_issuance"}:
+        with pytest.raises(ValueError, match="issuance"):
+            estimator.capture_forecast(mappings, start, end)
+        return
+    snapshot = estimator.capture_forecast(mappings, start, end)
+    if problem == "coverage":
+        with pytest.raises(ValueError, match="coverage"):
+            estimator.forecast_window_carbon(job, snapshot, start, end)
+    else:
+        moer = .25 * (3 * 100 + 5 * 200 + 2 * 300) / 10 + .75 * (3 * 500 + 5 * 400 + 2 * 300) / 10
+        expected = expected_it_power_w(job) * (10 / 60) / 1e6 * moer * LB_TO_KG
+        assert estimator.forecast_window_carbon(job, snapshot, start, end) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("missing_last_sample", [False, True])
+def test_immediate_forecast_caps_72_hour_request_and_requires_full_coverage(missing_last_sample):
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(hours=72)
+    points = [
+        {"point_time": (start + timedelta(minutes=5 * i)).isoformat(), "value": 100}
+        for i in range(72 * 12 - int(missing_last_sample))
+    ]
+    wt = MagicMock()
+    wt.get_forecast.return_value = {
+        "meta": {"units": "lbs_co2_per_mwh", "generated_at": start.isoformat()},
+        "data": points,
+    }
+    estimator = JobCarbonEstimator(wt)
+    snapshot = estimator.capture_forecast([("PJM", 1.0)], start, end)
+    wt.get_forecast.assert_called_once_with("PJM", horizon_hours=72)
+    job = _make_job(duration_hours=72)
+    if missing_last_sample:
+        with pytest.raises(ValueError, match="coverage"):
+            estimator.forecast_window_carbon(job, snapshot, start, end)
+    else:
+        assert estimator.forecast_window_carbon(job, snapshot, start, end) == pytest.approx(
+            expected_it_power_w(job) / 1e6 * 72 * 100 * LB_TO_KG,
         )
