@@ -3,10 +3,7 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
-from carbonsight_core.cloud.aws.gpu_catalog import (
-    aws_gpus_per_instance,
-    aws_instance_type_for_gpu,
-)
+from carbonsight_core.cloud.aws.gpu_catalog import aws_gpu_instance_spec
 from carbonsight_core.cloud.aws.spot_pricing import SpotPriceProvider
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.pricing import (
@@ -27,11 +24,13 @@ def _reset_pricing() -> None:
 
 class TestAwsGpuCatalog:
     def test_a100_maps_to_p4d(self) -> None:
-        assert aws_instance_type_for_gpu("A100") == "p4d.24xlarge"
-        assert aws_gpus_per_instance("A100") == 8
+        spec = aws_gpu_instance_spec("A100")
+        assert spec is not None
+        assert spec.instance_type == "p4d.24xlarge"
+        assert spec.gpus_per_instance == 8
 
     def test_unknown_gpu_returns_none(self) -> None:
-        assert aws_instance_type_for_gpu("MI300") is None
+        assert aws_gpu_instance_spec("MI300") is None
 
 
 class TestSpotPriceProvider:

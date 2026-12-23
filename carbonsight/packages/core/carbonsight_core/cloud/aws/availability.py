@@ -1,7 +1,7 @@
 """EC2 instance type offerings preflight."""
 
 from carbonsight_core.cloud.aws.base import HAS_BOTO, BaseAWSProvider, ClientError
-from carbonsight_core.cloud.aws.gpu_catalog import aws_instance_type_for_gpu
+from carbonsight_core.cloud.aws.gpu_catalog import aws_gpu_instance_spec
 from carbonsight_core.cloud.base import AvailabilityResult
 from carbonsight_core.config import Config
 
@@ -27,9 +27,9 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
         Unknown GPU types and API errors fail open (available=True).
         """
         normalized_gpu = gpu_type.strip().upper().split(":")[0].split("-")[0]
-        instance_type = aws_instance_type_for_gpu(gpu_type)
+        spec = aws_gpu_instance_spec(gpu_type)
 
-        if instance_type is None:
+        if spec is None:
             return AvailabilityResult(
                 region=region,
                 available=True,
@@ -37,6 +37,7 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
                 gpu_type=normalized_gpu,
                 reason="unknown GPU type; skipping availability check",
             )
+        instance_type = spec.instance_type
 
         if not HAS_BOTO:
             return AvailabilityResult(

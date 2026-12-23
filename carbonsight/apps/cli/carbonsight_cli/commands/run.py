@@ -32,7 +32,7 @@ from carbonsight_core.checkpoint import (
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
-    aws_instance_type_for_gpu,
+    aws_gpu_instance_spec,
     aws_job_estimate_unavailable,
 )
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
@@ -1304,6 +1304,8 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         options.carbon_price, yaml_path, carbonsight_block=carbonsight_block,
     )
 
+    gpu_spec = aws_gpu_instance_spec(job.gpu_type)
+
     return _LaunchContext(
         yaml_path=yaml_path,
         task=task,
@@ -1320,7 +1322,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         effective_carbon_price=effective_carbon_price,
         use_spot=options.use_spot,
         managed=options.managed,
-        spot_instance_type=job.instance_type or aws_instance_type_for_gpu(job.gpu_type) or "",
+        spot_instance_type=job.instance_type or (gpu_spec.instance_type if gpu_spec else ""),
     )
 
 
