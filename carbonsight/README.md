@@ -224,11 +224,15 @@ pip install -e ".[api]"
 uvicorn carbonsight_api.main:app --reload
 ```
 
+The server needs its own `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`. It fetches every grid's forecast at startup and every 15 minutes, keeps them in memory, and ranks from that copy, so a request never calls WattTime or AWS. A forecast is used until an hour after WattTime issued it. It can also run in a container (`docker compose -f infra/docker/docker-compose.yml up --build`).
+
 - `GET /health` — the process is up
-- `GET /v1/ready` — `503` when the WattTime login is missing; it does not check that the login works
+- `GET /v1/ready` — `200` with the number of grids that have a current forecast; `503` when none do
 - `GET /v1/regions` — regions and their mapping confidence
 - `GET /v1/openapi.json` — the request and response schema; the `/docs` pages are off
-- `POST /v1/recommendations` — GPU, size, duration and cost premium, returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
+- `POST /v1/recommendations` — GPU, size, duration and cost premium, returning the same object as `advise --json`; `503` when no region has a current forecast
+
+The server takes jobs of one hour or more and returns carbon to two significant figures. It never returns WattTime's values, but a kg estimate divided by the job's energy (which follows from the GPU, size and duration) gives an approximate forecast average (MOER) for that grid, and repeated requests can narrow it further.
 
 A bad or missing key gets `401`, too many requests `429`, unknown fields and out-of-range values `422`. Errors are `{"detail": "<one line>"}`.
 

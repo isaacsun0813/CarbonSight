@@ -8,12 +8,13 @@ import pytest
 import typer
 from carbonsight_api.deps import get_registry
 from carbonsight_api.main import app as api_app
-from carbonsight_api.routes import recommendations
+from carbonsight_api.refresh import ServerData
 from carbonsight_cli import setup_checks
 from carbonsight_cli.commands import job_setup, setup
 from carbonsight_cli.main import app
 from carbonsight_core import config as config_module
 from carbonsight_core.config import Config
+from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.hosted import (
     HostedApi,
@@ -23,7 +24,7 @@ from carbonsight_core.hosted import (
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
-from conftest import TEST_API_KEY, flat_forecast, grid_registry
+from conftest import TEST_API_KEY, flat_forecast, grid_registry, served_forecast
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
@@ -38,11 +39,14 @@ def _forecasts():
 
 @pytest.fixture
 def server(monkeypatch, api_client):
-    """The real API with fake WattTime; returns the request bodies it received."""
+    """The real API with a filled snapshot; returns the request bodies it received."""
     monkeypatch.setitem(api_app.dependency_overrides, get_registry, lambda: grid_registry(GRIDS))
-    login = SimpleNamespace(watttime_username="u", watttime_password="p")
-    monkeypatch.setattr(recommendations, "require_watttime_config", lambda: login)
-    monkeypatch.setattr(recommendations, "WattTimeClient", lambda config: _forecasts())
+    data = ServerData(grid_registry(GRIDS))
+    data.refresh_forecasts(SimpleNamespace(
+        check_login=lambda: None,
+        get_forecast=lambda grid, **kwargs: served_forecast(MOER[grid]),
+    ))
+    monkeypatch.setitem(api_app.state._state, "data", data)
     sent = []
 
     class Recording(TestClient):
@@ -72,14 +76,16 @@ def test_hosted_and_local_rankings_agree(server):
     assert hosted.price_source == local.price_source
 
 
-def test_a_short_job_is_sent_as_one_hour_and_scaled_back(server):
+def test_a_short_job_is_sent_as_one_hour_and_scaled_back(server, monkeypatch):
+    # Random power samples plus rounding could otherwise move the two answers apart.
+    monkeypatch.setattr(JobCarbonEstimator, "sample_energy_mwh", staticmethod(lambda job, rng=None: [0.0001] * 10))
     request = RankingRequest(max_cost_premium=5)
     hour = _hosted(server).rank(JobSpec(gpu_type="T4", duration_hours=1), request)
     half = _hosted(server).rank(JobSpec(gpu_type="T4", duration_hours=0.5), request)
     assert server.sent[-1]["duration_hours"] == 1.0
     for short, full in zip(half.regions, hour.regions, strict=True):
         assert short.expected_cost_usd == pytest.approx(full.expected_cost_usd / 2)
-        assert short.expected_co2_kg_mean == pytest.approx(full.expected_co2_kg_mean / 2, rel=0.05)
+        assert short.expected_co2_kg_mean == pytest.approx(full.expected_co2_kg_mean / 2)
         assert any("scaled" in note for note in short.notes)
     window = half.forecast_window
     assert (window.end_utc - window.start_utc).total_seconds() == 1800

@@ -30,6 +30,7 @@ from carbonsight_core.watttime import (
 from carbonsight_core.watttime import (
     MAX_FORECAST_HOURS,
     SUPPORTED_MOER_UNIT,
+    ForecastSource,
     WattTimeAuthError,
     WattTimeClient,
     WattTimeError,
@@ -166,15 +167,19 @@ def observed_duration_hours(segments: Sequence[ObservedSegment]) -> float | None
 
 
 class JobCarbonEstimator:
-    """Forecast and actual CO₂ for a job using one WattTime client (token cache is per-client)."""
+    """Forecast and actual CO₂ for a job using one WattTime client (token cache is per-client).
 
-    __slots__ = ("_watt_time", "_long_jobs", "_prices")
+    ``forecast_hours`` is how much of each forecast is used; actual totals need a ``WattTimeClient``.
+    """
+
+    __slots__ = ("_watt_time", "_long_jobs", "_prices", "_forecast_hours")
 
     def __init__(
-        self, watt_time: WattTimeClient, *, long_jobs: LongJobRule = LastDayExtrapolation(),
-        prices: PriceTable | None = None,
+        self, watt_time: ForecastSource, *, long_jobs: LongJobRule = LastDayExtrapolation(),
+        prices: PriceTable | None = None, forecast_hours: int = MAX_FORECAST_HOURS,
     ) -> None:
         self._watt_time = watt_time
+        self._forecast_hours = forecast_hours
         self._long_jobs = long_jobs
         self._prices = prices or packaged_prices()
 
@@ -209,10 +214,10 @@ class JobCarbonEstimator:
                 strict=True, max_gap_seconds=MAX_MOER_GAP_SECONDS,
             )
 
-        forecast_hours = min(hours, MAX_FORECAST_HOURS)
+        forecast_hours = min(hours, self._forecast_hours)
         forecast_end = start + timedelta(hours=forecast_hours)
         forecast_moer = average(start, forecast_end)
-        if hours <= MAX_FORECAST_HOURS:
+        if hours <= self._forecast_hours:
             return forecast_moer
         tail_moer = average(*self._long_jobs.reference_window(start, forecast_end))
         return (forecast_moer * forecast_hours + tail_moer * (hours - forecast_hours)) / hours

@@ -35,7 +35,7 @@ from carbonsight_core.models import (
     JobSpec,
     RegionRanking,
 )
-from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
+from carbonsight_core.watttime import MAX_FORECAST_HOURS, ForecastSource, WattTimeError
 
 IMMEDIATE_BASELINE_POLICY = "immediate_ondemand_v1"
 _ENABLED_REGION_SKIP_REASON = "region not enabled for this AWS account"
@@ -69,18 +69,20 @@ class AwsRegionRankingService:
         "_estimator",
         "_policies",
         "_prices",
+        "_forecast_hours",
     )
 
     def __init__(
         self,
         registry: Registry,
-        watt_time: WattTimeClient,
+        watt_time: ForecastSource,
         *,
         quota_checker: QuotaChecker | None = None,
         availability_checker: InstanceAvailabilityChecker | None = None,
         enabled_regions_provider: EnabledRegionsProvider | None = None,
         policies: Sequence[RegionPolicy] = (MissingDataPolicy(), CostCeilingPolicy()),
         prices: PriceTable | None = None,
+        forecast_hours: int = MAX_FORECAST_HOURS,
     ) -> None:
         self._policies = policies
         self._prices = prices or packaged_prices()
@@ -88,7 +90,10 @@ class AwsRegionRankingService:
         self._quota_checker = quota_checker
         self._availability_checker = availability_checker
         self._enabled_regions_provider = enabled_regions_provider
-        self._estimator = JobCarbonEstimator(watt_time, prices=self._prices)
+        self._forecast_hours = forecast_hours
+        self._estimator = JobCarbonEstimator(
+            watt_time, prices=self._prices, forecast_hours=forecast_hours,
+        )
 
     def rank(
         self, job: JobSpec, request: RankingRequest, *, use_spot: bool = False,
@@ -112,7 +117,7 @@ class AwsRegionRankingService:
         window = ForecastWindow(
             start_utc=start,
             end_utc=start + timedelta(hours=job.duration_hours),
-            extrapolated_hours=max(0.0, job.duration_hours - MAX_FORECAST_HOURS),
+            extrapolated_hours=max(0.0, job.duration_hours - self._forecast_hours),
         )
         return RegionRanking(
             regions=rows,

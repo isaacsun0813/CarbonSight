@@ -2,16 +2,31 @@
 
 import logging
 import os
+from contextlib import asynccontextmanager
 from importlib.metadata import version
 
+from carbonsight_core.config import Config
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from carbonsight_api.auth import Authenticator, load_keys
+from carbonsight_api.deps import get_registry
+from carbonsight_api.limits import BodyLimit
+from carbonsight_api.refresh import ServerData, start_refreshing
 from carbonsight_api.routes import ready, recommendations, regions
 
+
+@asynccontextmanager
+async def refresh_while_serving(app: FastAPI):
+    tasks = start_refreshing(app.state.data, Config.from_env())
+    yield
+    for task in tasks:
+        task.cancel()
+
+
 app = FastAPI(
+    lifespan=refresh_while_serving,
     title="CarbonSight API (experimental)",
     description="Experimental: it may change. Do not expose it to the internet.",
     version=version("carbonsight"),
@@ -20,6 +35,7 @@ app = FastAPI(
     openapi_url=None,
 )
 app.state.auth = Authenticator(load_keys(os.environ.get("CARBONSIGHT_API_KEYS", "")))
+app.state.data = ServerData(get_registry())
 
 _log = logging.getLogger("carbonsight_api")
 _log.setLevel(logging.INFO)
@@ -42,6 +58,10 @@ async def require_key(request: Request, call_next):
         return response
     finally:
         _log.info("accepted status=%s owner=%s", status, owner)
+
+
+# Added after the key check, so that it runs before it.
+app.add_middleware(BodyLimit)
 
 
 @app.exception_handler(RequestValidationError)

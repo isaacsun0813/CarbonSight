@@ -1,12 +1,12 @@
 """
 WattTime v3 API client.
-Design doc: GET /v2/login (basic auth), token cache, /v3/my-access, /v3/region-from-loc,
+Design doc: GET /login (basic auth), token cache, /v3/my-access, /v3/region-from-loc,
 /v3/forecast, /v3/historical, /v3/signal-index. Units: lbs_co2_per_mwh. 401 refresh, 429 backoff.
 """
 
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -50,6 +50,12 @@ def assert_moer_units(data: Any) -> None:
         raise WattTimeError(f"Unsupported MOER sample units; expected '{SUPPORTED_MOER_UNIT}'. Refusing to compute.")
 
 
+class ForecastSource(Protocol):
+    """Where rankings get forecasts: WattTime itself, or a server's snapshot of it."""
+
+    def get_forecast(self, region: str, *, horizon_hours: int) -> dict[str, Any]: ...
+
+
 class WattTimeClient:
     """WattTime v3 client with login, token cache, and MOER endpoints."""
 
@@ -63,9 +69,8 @@ class WattTimeClient:
     def _ensure_token(self, client: httpx.Client) -> None:
         if self._config.cache_tokens and self._token and time.time() < self._token_expires_at:
             return
-        # WattTime v2 login returns token; v3 may differ - use v2 login per common docs
         r = client.get(
-            f"{WATTTIME_BASE}/v2/login",
+            f"{WATTTIME_BASE}/login",
             auth=(self._config.watttime_username, self._config.watttime_password),
             timeout=self._timeout,
         )
@@ -111,7 +116,8 @@ class WattTimeClient:
                 self._ensure_token(client)
                 headers["Authorization"] = f"Bearer {self._token}"
                 retry_on_401 = False
-                continue
+                # Not a `continue`, which would use up a try: there may be only one.
+                r = client.request(method, url, headers=headers, params=params, json=json, timeout=self._timeout)
             if r.status_code == 429:
                 time.sleep(2 ** attempt)
                 continue
@@ -127,9 +133,13 @@ class WattTimeClient:
                 r.raise_for_status()
                 return r.json()
         except httpx.HTTPStatusError as err:
+            # A new token was refused too. A 403 is one grid the account may not read.
+            refused = err.response.status_code == 401
+            error = WattTimeAuthError if refused else WattTimeError
+            hint = ". Check your WattTime login." if refused else ""
             # str(err) spans two lines; callers print one.
-            raise WattTimeError(
-                f"WattTime {err.request.url.path} failed: HTTP {err.response.status_code}"
+            raise error(
+                f"WattTime {err.request.url.path} failed: HTTP {err.response.status_code}{hint}"
             ) from err
         except (httpx.HTTPError, ValueError) as err:
             raise WattTimeError(f"WattTime {path} failed: {type(err).__name__}") from err

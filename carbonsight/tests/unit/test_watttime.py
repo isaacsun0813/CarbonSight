@@ -82,7 +82,7 @@ def test_login_failures_are_typed_and_hide_the_password(failure, expected):
 
 def test_forbidden_forecast_is_a_region_failure_not_a_login_failure():
     def handler(request):
-        if request.url.path == "/v2/login":
+        if request.url.path == "/login":
             return httpx.Response(200, json={"token": "t"})
         return httpx.Response(403)
 

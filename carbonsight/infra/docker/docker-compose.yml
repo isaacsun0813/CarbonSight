@@ -7,7 +7,21 @@ services:
       dockerfile: infra/docker/Dockerfile.api
     ports:
       - "127.0.0.1:8000:8000"
+    # Limited, because each start fetches every forecast from WattTime again.
+    restart: on-failure:5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
     environment:
       WATTTIME_USERNAME: ${WATTTIME_USERNAME:-}
       WATTTIME_PASSWORD: ${WATTTIME_PASSWORD:-}
       CARBONSIGHT_API_KEYS: ${CARBONSIGHT_API_KEYS:-}
+      # The read-only price identity. Named apart, so your own AWS login is never passed in.
+      AWS_ACCESS_KEY_ID: ${CARBONSIGHT_PRICE_AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${CARBONSIGHT_PRICE_AWS_SECRET_ACCESS_KEY:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}

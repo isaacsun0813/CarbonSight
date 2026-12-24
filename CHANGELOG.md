@@ -8,9 +8,11 @@
 - `--checkpoint` is off by default and needs your own S3 bucket (`--checkpoint-bucket` or `CARBONSIGHT_CHECKPOINT_BUCKET`). CarbonSight no longer creates buckets or adds flags to your command.
 - A duration without a unit is rejected.
 - The HTTP API is experimental. `/v1/runs` and `/v1/mappings/revalidate` are removed (use `carbonsight mappings validate`), and unknown or out-of-range request fields get `422`.
+- The API takes `duration_hours` of 1 or more and returns carbon to two significant figures. The CLI scales shorter jobs itself.
 - Docker Compose no longer starts Postgres, and publishes the API on `127.0.0.1` only.
 - A GPU count that AWS does not sell, such as `A100:1`, is rejected.
 - `train` defaults to `T4:1` and leaves CPUs and memory to the instance.
+- When WattTime refuses a new token too, `advise`, `run` with a pinned region and `mappings validate` stop with exit 1 instead of skipping regions.
 - `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
 
 ### Added
@@ -23,6 +25,7 @@
 - Durations can be combined, such as `1h30m`.
 - `mappings validate --strict`.
 - `GET /v1/ready` on the API.
+- The API fetches forecasts and AWS prices on a timer and ranks from memory, and its image runs as a non-root user from a hash-locked dependency list.
 - API keys: the API needs one for everything but `/health`, with per-key rate limits. `/docs` is off.
 - Without a WattTime login, `advise` and `run` can use a CarbonSight API key (`CARBONSIGHT_API_KEY`, `CARBONSIGHT_API_URL`). No public service exists yet.
 

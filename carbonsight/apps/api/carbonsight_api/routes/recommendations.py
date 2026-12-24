@@ -3,17 +3,18 @@
 from typing import Annotated
 
 from carbonsight_core.cloud.aws.gpu_catalog import require_aws_shape
+from carbonsight_core.cloud.aws.prices import packaged_prices
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.models import JobSpec
+from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
-from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from carbonsight_api.deps import get_registry, require_watttime_config
+from carbonsight_api.deps import get_registry
+from carbonsight_api.refresh import SERVED_FORECAST_HOURS
 
 router = APIRouter()
 
@@ -26,7 +27,7 @@ class RecommendationRequest(BaseModel):
 
     gpu_type: _Code = "T4"
     gpu_count: int = Field(1, gt=0, le=64)
-    duration_hours: float = Field(1.0, gt=0, le=720)
+    duration_hours: float = Field(1.0, ge=1, le=720)
     gpu_power_limit_w: float | None = Field(None, gt=0, le=2000)
     cpu_count: int | None = Field(None, ge=1, le=1024)
     mem_gib: float | None = Field(None, gt=0, le=32768)
@@ -48,9 +49,27 @@ class RecommendationRequest(BaseModel):
     )
 
 
+def _coarse(row: EstimateResult) -> EstimateResult:
+    """Carbon to two significant figures, which blurs the forecast value it came from."""
+    if not row.carbon_available:
+        return row
+    exact = row.expected_co2_kg_mean
+    mean = float(f"{exact:.2g}")
+
+    def spread(value: float) -> float:
+        # Scaled from the rounded mean: rounding each value alone would narrow down the exact one.
+        return float(f"{mean * value / exact:.2g}") if exact else 0.0
+
+    return row.model_copy(update={
+        "expected_co2_kg_mean": mean,
+        "expected_co2_kg_p10": spread(row.expected_co2_kg_p10),
+        "expected_co2_kg_p90": spread(row.expected_co2_kg_p90),
+    })
+
+
 @router.post("/recommendations")
 def post_recommendations(
-    req: RecommendationRequest, reg: Registry = Depends(get_registry),
+    req: RecommendationRequest, http: Request, reg: Registry = Depends(get_registry),
 ) -> dict:
     """Rank regions greenest-first, filtered by cost premium vs cheapest (matches `carbonsight advise`)."""
     job = JobSpec(
@@ -69,8 +88,17 @@ def post_recommendations(
         gpu_power_limit_w(job)
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from err
-    watt_time = WattTimeClient(require_watttime_config())
-    ranking = AwsRegionRankingService(reg, watt_time)
+    data = http.app.state.data
+    prices = data.prices()
+    # As the CLI does: a live table can lack an instance altogether, such as one with no Spot quote.
+    if all(
+        prices.hourly_usd(job, entry.region_code, use_spot=req.use_spot) is None
+        for entry in reg.all_regions() if entry.provider == "aws"
+    ):
+        prices = packaged_prices()
+    ranking = AwsRegionRankingService(
+        reg, data.snapshot, prices=prices, forecast_hours=SERVED_FORECAST_HOURS,
+    )
     try:
         request = RankingRequest(
             max_cost_premium=req.max_cost_premium,
@@ -79,8 +107,9 @@ def post_recommendations(
             regions=None if req.regions is None else frozenset(req.regions),
         )
         result = ranking.rank(job, request, use_spot=req.use_spot)
-    except (WattTimeAuthError, NoCarbonDataError) as err:
+    except NoCarbonDataError as err:
         raise HTTPException(status_code=503, detail=str(err)) from err
     if not result.regions:
         raise HTTPException(status_code=503, detail="No region can be ranked for this job.")
+    result = result.model_copy(update={"regions": [_coarse(row) for row in result.regions]})
     return result.model_dump(mode="json")
