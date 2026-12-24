@@ -29,7 +29,7 @@ We do **not** use unit tests. We verify the system only with **end-to-end tests*
 
 **Where E2E tests live**
 
-- `tests/e2e/` — all E2E tests: CLI flows (`advise`, `run --dry-run`, `mappings validate`, `backtest run`), API flows (POST recommendations, GET runs, etc.). Each test runs the real application; HTTP is recorded/replayed via vcr.
+- `tests/e2e/` — all E2E tests: CLI flows (`advise`, `run --dry-run`, `mappings validate`), API flows (POST recommendations, GET runs, etc.). Each test runs the real application; HTTP is recorded/replayed via vcr.
 - `tests/e2e/cassettes/` — vcr cassette files (YAML). One per test or per logical flow. Redact secrets via vcr `filter_headers` / `filter_post_data`.
 - `tests/fixtures/` — YAML job specs, minimal SkyPilot YAML, seed data. Consumed by E2E only.
 
@@ -110,7 +110,7 @@ In each phase below, **Testing** describes only **E2E scenarios** and how they u
 
 ## Phase 4: CLI MVP (Weeks 3–4)
 
-**Goal:** `advise`, `run`, `mappings validate`, `backtest run` with Rich tables and JSON mode.
+**Goal:** `advise`, `run`, `mappings validate` with Rich tables and JSON mode.
 
 | Task | Details |
 |------|--------|
@@ -120,9 +120,8 @@ In each phase below, **Testing** describes only **E2E scenarios** and how they u
 | **4.3** Cost model | Use SkyPilot pricing (or cached prices) + optional AWS spot. Integrate into scoring: score = w_carbon * normalized(co2) + w_cost * normalized(cost). |
 | **4.4** `carbonsight run train.yaml [--dry-run] [--no-exec]` | Run advise → preflight (Phase 5) → patch YAML with chosen region → if not dry-run/no-exec, call SkyPilot to launch. Emit patched YAML when dry-run. |
 | **4.5** `carbonsight mappings validate` | Run drift checks (region-from-loc vs stored); print diff and confidence drops. |
-| **4.6** `carbonsight backtest run --days 180 --n 1000` | Generate 1000 synthetic workloads (GPU type/count, duration, start time). For each: decision-time view (forecast/nowcast + spot at t0), select region by score, compare to oracle (best realized). Output: savings vs baseline, regret distribution, rank accuracy (top-1/top-3). |
 
-**Testing (Phase 4)** — E2E with replayer. (1) **E2E advise:** `carbonsight advise --yaml tests/fixtures/train_minimal.yaml --json` → exit 0, JSON parseable, ranked regions with cloud_region, expected_co2_kg_mean, mapping_confidence. With `--explain`, stdout contains explain/driver text. (2) **E2E run --dry-run:** `carbonsight run tests/fixtures/train_minimal.yaml --dry-run` → exit 0; stdout or out-file has patched YAML with `resources.region` set; no SkyPilot launch (subprocess not invoked). (3) **E2E mappings validate:** `carbonsight mappings validate` → exit 0; output has diff/confidence/ok. (4) **E2E backtest:** `carbonsight backtest run --days 1 --n 10` (small) with replayed WattTime (and optional AWS spot cassette); exit 0; output or artifact has carbon savings, regret, rank accuracy; same seed → same metrics. **How to run:** `pytest tests/e2e/ -v` (replay). Record: `pytest tests/e2e/ -v --record-mode=once` with credentials. **Done when:** All four E2E flows pass in replay; advise and run --dry-run produce expected output; backtest is reproducible.
+**Testing (Phase 4)** — E2E with replayer. (1) **E2E advise:** `carbonsight advise --yaml tests/fixtures/train_minimal.yaml --json` → exit 0, JSON parseable, ranked regions with cloud_region, expected_co2_kg_mean, mapping_confidence. With `--explain`, stdout contains explain/driver text. (2) **E2E run --dry-run:** `carbonsight run tests/fixtures/train_minimal.yaml --dry-run` → exit 0; stdout or out-file has patched YAML with `resources.region` set; no SkyPilot launch (subprocess not invoked). (3) **E2E mappings validate:** `carbonsight mappings validate` → exit 0; output has diff/confidence/ok. **How to run:** `pytest tests/e2e/ -v` (replay). Record: `pytest tests/e2e/ -v --record-mode=once` with credentials. **Done when:** All three E2E flows pass in replay; advise and run --dry-run produce expected output.
 
 ---
 
@@ -169,17 +168,9 @@ In each phase below, **Testing** describes only **E2E scenarios** and how they u
 
 ---
 
-## Phase 8: Backtesting Harness (Weeks 6–8)
+## Phase 8
 
-**Goal:** Reproducible backtest with 1000 workloads, WattTime historical + AWS spot data, and metrics (savings, regret, rank accuracy).
-
-| Task                              |     Details               |
-|-      -   -   -   -   -   |   -   -   -   -   -   -   -   -   |
-| **8.1** Data ingest | Scripts to build: watttime_moer.parquet (wt_region, point_time, value, units, data_point_period_seconds, model_date), aws_spot_prices.parquet (region, instance_type, timestamp, price_usd_per_hour). workloads_seed.json for reproducibility. |
-| **8.2** Simulation loop | For each of 1000 workloads: decision-time view (MOER forecast/nowcast + spot at t0), select region by score, compute oracle (best realized over [t0,t1]), compute regret and savings vs baseline. |
-| **8.3** Metrics and report | Primary: carbon savings %, cost savings %, regret distribution, rank accuracy (top-1, top-3). Secondary: confidence calibration, sensitivity to weights. Output artifacts (CSV/JSON + optional plots). |
-
-**Testing (Phase 8)** — E2E. (1) **E2E backtest (small):** `carbonsight backtest run --days 1 --n 20` (or equivalent) with fixture data or replayed WattTime/AWS cassettes; exit 0; output has carbon savings, cost savings, regret, rank accuracy. (2) **Reproducibility:** Same seed twice → same metrics. (3) **Regret ceiling (optional):** E2E with larger n/days and threshold assertion; mark slow, run nightly. **How to run:** `pytest tests/e2e/test_backtest.py -v`. **Done when:** E2E backtest produces metrics and is reproducible; regret ceiling E2E exists and can gate releases.
+After v1: a backtest that replays past forecasts through `AwsRegionRankingService`.
 
 ---
 
@@ -187,11 +178,11 @@ In each phase below, **Testing** describes only **E2E scenarios** and how they u
 
 | Task | Details |
 |------|--------|
-| **9.1** Critical acceptance as E2E | (1) Mapping determinism: E2E that runs advise twice with same coords/cassette; same ranking. (2) Unit correctness: E2E unit-gate (Phase 3). (3) Boundary drift: E2E mappings validate with drift cassette. (4) Backtest regret ceiling: E2E Phase 8. |
+| **9.1** Critical acceptance as E2E | (1) Mapping determinism: E2E that runs advise twice with same coords/cassette; same ranking. (2) Unit correctness: E2E unit-gate (Phase 3). (3) Boundary drift: E2E mappings validate with drift cassette. |
 | **9.2** CI | Lint (ruff, mypy). E2E only: `pytest tests/e2e/ -v` (replay). Optional: nightly or weekly re-record job with secrets to refresh cassettes. |
-| **9.3** Docs | README: install, .env, advise/run/mappings validate/backtest examples. Mapping registry format. |
+| **9.3** Docs | README: install, .env, advise/run/mappings validate examples. Mapping registry format. |
 
-**Testing (Phase 9)** — All critical checks are E2E. (1) **E2E mapping determinism:** Same cassette, two runs of advise; assert consistent ranking. (2) **E2E unit gate:** Already in Phase 3. (3) **E2E boundary drift:** mappings validate with drift cassette. (4) **E2E regret ceiling:** backtest E2E with threshold. CI: `ruff check . && mypy . && pytest tests/e2e/ -v`. Optional: script or job to run `pytest tests/e2e/ -v --record-mode=once` with secrets and commit cassettes. **How to run:** `pytest tests/e2e/ -v`; full CI workflow. **Done when:** All E2E pass in CI (replay); optional re-record job documented; README up to date.
+**Testing (Phase 9)** — All critical checks are E2E. (1) **E2E mapping determinism:** Same cassette, two runs of advise; assert consistent ranking. (2) **E2E unit gate:** Already in Phase 3. (3) **E2E boundary drift:** mappings validate with drift cassette. CI: `ruff check . && mypy . && pytest tests/e2e/ -v`. Optional: script or job to run `pytest tests/e2e/ -v --record-mode=once` with secrets and commit cassettes. **How to run:** `pytest tests/e2e/ -v`; full CI workflow. **Done when:** All E2E pass in CI (replay); optional re-record job documented; README up to date.
 
 ---
 
@@ -211,7 +202,6 @@ Phase 2 (mapping registry) ─┼──→ Phase 3 (estimator)
                                   Phase 6 (SkyPilot execution)
                                         ↓
 Phase 7 (API + Postgres) ←─────────────┘ (can start after 2/3)
-Phase 8 (backtest) ← after 3 + data ingest
 Phase 9 (polish/CI) ← ongoing
 ```
 
@@ -226,7 +216,7 @@ Phase 9 (polish/CI) ← ongoing
 5. Implement the IT-power model + single-region MOER integration and one Monte Carlo pass to get mean + p10/p90; exclude unmeasured facility overhead.
 6. Add `carbonsight advise` that: loads YAML → builds JobSpec → for each region gets mapping + MOER → runs estimator → ranks and prints table.
 
-From there, add `run` (with preflight and SkyPilot patch), then Postgres + API, then backtest and CI.
+From there, add `run` (with preflight and SkyPilot patch), then Postgres + API, then CI.
 
 ---
 
@@ -249,4 +239,4 @@ From there, add `run` (with preflight and SkyPilot patch), then Postgres + API, 
 - vcr.py: https://vcrpy.readthedocs.io/
 - pytest-recording: https://pytest-recording.readthedocs.io/
 - SkyPilot YAML and CLI: SkyPilot docs (YAML spec, `sky jobs launch`, etc.)
-- Design doc: "CarbonSight Technical Design for Execution" (full truth table, estimator formulas, backtest design, security).
+- Design doc: "CarbonSight Technical Design for Execution" (full truth table, estimator formulas, security).

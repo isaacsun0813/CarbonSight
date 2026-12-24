@@ -129,7 +129,6 @@ Optional: `--gpu-util 0.72` or `--nvidia-smi` to anchor GPU power (see `examples
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
 | `carbonsight mappings validate [--json]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
-| `carbonsight backtest run [--json]` | Synthetic MOER/price policy experiment |
 
 `advise` and `run` rank on each grid's average forecast MOER over the whole job and print the window, for example `Forecast window: 2026-01-01 00:00 to 2026-01-06 00:00 UTC (last 48h extrapolated from the forecast's final 24h)`. WattTime forecasts stop at 72h.
 
