@@ -19,6 +19,7 @@ from carbonsight_core.estimator.power_model import (
     sample_power_params,
 )
 from carbonsight_core.estimator.pricing import estimate_cost_usd, estimate_job_cost
+from carbonsight_core.heuristics.long_jobs import LastDayExtrapolation, LongJobRule
 from carbonsight_core.models import ActualRunResult, EstimateResult, JobSpec
 from carbonsight_core.watttime import (
     LB_TO_KG as LB_TO_KG,
@@ -34,6 +35,7 @@ from carbonsight_core.watttime import (
 
 MONTE_CARLO_SAMPLES = 1000
 MOER_PERIOD_SECONDS = 300
+MAX_MOER_GAP_SECONDS = 300
 
 
 def it_mwh(p_it_w: float, duration_hours: float) -> float:
@@ -47,18 +49,24 @@ def time_weighted_moer(
     actual_end: datetime,
     *,
     period_seconds: float | None = None,
+    max_gap_seconds: float | None = None,
 ) -> float:
     """Compute time-weighted average MOER (lb/MWh) over [actual_start, actual_end].
 
     Each data point covers the interval from its timestamp to the next point's
     timestamp. The first and last intervals are clipped to actual_start/actual_end.
     If only one point, its value is used directly.
+
+    The average is over the covered time. More than ``max_gap_seconds`` of uncovered
+    time raises; the default allows none when ``period_seconds`` is given.
     """
     if period_seconds is None and len(points) == 1:
         return float(points[0]["value"])
     total_seconds = (actual_end - actual_start).total_seconds()
     if period_seconds is not None and (not isfinite(period_seconds) or period_seconds <= 0):
         raise ValueError("invalid MOER sample period")
+    if max_gap_seconds is None:
+        max_gap_seconds = 0.0 if period_seconds is not None else MAX_MOER_GAP_SECONDS
 
     def point_time(point: dict[str, Any]) -> datetime:
         dt = datetime.fromisoformat(point["point_time"])
@@ -76,9 +84,9 @@ def time_weighted_moer(
                 raise ValueError("invalid MOER sample")
             weighted_sum += value * overlap
             covered += overlap
-    if period_seconds is not None and not isclose(covered, total_seconds, rel_tol=0, abs_tol=1e-6):
+    if covered <= 0 or total_seconds - covered > max_gap_seconds + 1e-6:
         raise ValueError("incomplete MOER coverage")
-    return weighted_sum / total_seconds
+    return weighted_sum / covered
 
 
 def _weighted_window_moer(
@@ -88,6 +96,7 @@ def _weighted_window_moer(
     end: datetime,
     *,
     strict: bool,
+    max_gap_seconds: float | None = None,
 ) -> float:
     if strict and (
         any(not isfinite(weight) or weight < 0 for _, weight in mappings)
@@ -101,8 +110,17 @@ def _weighted_window_moer(
         points, period = load(region)
         if not points:
             raise ValueError(f"no MOER data for {region}")
-        total += weight * time_weighted_moer(points, start, end, period_seconds=period)
+        total += weight * time_weighted_moer(
+            points, start, end, period_seconds=period, max_gap_seconds=max_gap_seconds,
+        )
     return total
+
+
+def sample_period(data: dict[str, Any]) -> float:
+    meta = data.get("meta") or {}
+    return float(data.get(
+        "data_point_period_seconds", meta.get("data_point_period_seconds", MOER_PERIOD_SECONDS),
+    ))
 
 
 def _forecast_issuance(value: object, decision: datetime) -> datetime:
@@ -147,10 +165,13 @@ def observed_duration_hours(segments: Sequence[ObservedSegment]) -> float | None
 class JobCarbonEstimator:
     """Forecast and actual CO₂ for a job using one WattTime client (token cache is per-client)."""
 
-    __slots__ = ("_watt_time",)
+    __slots__ = ("_watt_time", "_long_jobs")
 
-    def __init__(self, watt_time: WattTimeClient) -> None:
+    def __init__(
+        self, watt_time: WattTimeClient, *, long_jobs: LongJobRule = LastDayExtrapolation(),
+    ) -> None:
         self._watt_time = watt_time
+        self._long_jobs = long_jobs
 
     @staticmethod
     def sample_energy_mwh(job: JobSpec, rng: random.Random | None = None) -> list[float]:
@@ -163,20 +184,33 @@ class JobCarbonEstimator:
     def _weighted_forecast_moer_lb_per_mwh(
         self,
         watttime_regions: list[tuple[str, float]],
-        client: Any = None,
+        start: datetime,
+        hours: float,
     ) -> float:
-        if not any(weight > 0 for _, weight in watttime_regions):
-            raise ValueError("missing WattTime mapping")
-        total = 0.0
-        for region, weight in watttime_regions:
-            if weight == 0:
-                continue
-            data = self._watt_time.get_forecast(region, horizon_hours=1, client=client)
-            value = float(data["data"][0]["value"])
-            if not isfinite(value):
-                raise ValueError("invalid forecast value")
-            total += weight * value
-        return total
+        """Average forecast MOER over a job of ``hours`` beginning at ``start``."""
+        forecasts: dict[str, tuple[list[dict[str, Any]], float]] = {}
+
+        def load(region: str) -> tuple[list[dict[str, Any]], float]:
+            if region not in forecasts:
+                data = self._watt_time.get_forecast(
+                    region, horizon_hours=min(ceil(hours) + 1, MAX_FORECAST_HOURS),
+                )
+                forecasts[region] = (data.get("data") or [], sample_period(data))
+            return forecasts[region]
+
+        def average(window_start: datetime, window_end: datetime) -> float:
+            return _weighted_window_moer(
+                watttime_regions, load, window_start, window_end,
+                strict=True, max_gap_seconds=MAX_MOER_GAP_SECONDS,
+            )
+
+        forecast_hours = min(hours, MAX_FORECAST_HOURS)
+        forecast_end = start + timedelta(hours=forecast_hours)
+        forecast_moer = average(start, forecast_end)
+        if hours <= MAX_FORECAST_HOURS:
+            return forecast_moer
+        tail_moer = average(*self._long_jobs.reference_window(start, forecast_end))
+        return (forecast_moer * forecast_hours + tail_moer * (hours - forecast_hours)) / hours
 
     def estimate_region(
         self,
@@ -190,6 +224,7 @@ class JobCarbonEstimator:
         rng: random.Random | None = None,
         use_spot: bool = False,
         energy_samples_mwh: list[float] | None = None,
+        start: datetime | None = None,
     ) -> EstimateResult:
         """
         Monte Carlo carbon + cost estimate for one cloud region (forecast MOER, sampled power).
@@ -205,7 +240,9 @@ class JobCarbonEstimator:
         try:
             moer_lb = (
                 moer_override if moer_override is not None
-                else self._weighted_forecast_moer_lb_per_mwh(watttime_regions, None)
+                else self._weighted_forecast_moer_lb_per_mwh(
+                    watttime_regions, start or datetime.now(UTC), job.duration_hours,
+                )
             )
         except WattTimeAuthError:
             raise
@@ -254,10 +291,8 @@ class JobCarbonEstimator:
             meta = data.get("meta") or {}
             issued = _forecast_issuance(meta.get("generated_at", data.get("generated_at")), start)
             points = data.get("data") or []
-            period = data.get(
-                "data_point_period_seconds", meta.get("data_point_period_seconds", MOER_PERIOD_SECONDS),
-            )
-            if not points or not isfinite(float(period)) or float(period) <= 0:
+            period = sample_period(data)
+            if not points or not isfinite(period) or period <= 0:
                 raise ValueError("missing forecast points or invalid sample period")
             samples = []
             for point in points:
@@ -266,7 +301,7 @@ class JobCarbonEstimator:
                 if point_time.tzinfo is None or not isfinite(value):
                     raise ValueError("invalid forecast sample")
                 samples.append({"point_time": point_time.isoformat(), "value": value})
-            grids.append((region, weight, float(period), samples, issued.isoformat()))
+            grids.append((region, weight, period, samples, issued.isoformat()))
         if not isclose(sum(weight for _, weight, *_ in grids), 1.0):
             raise ValueError("missing or invalid WattTime mapping")
         return json.dumps(grids)

@@ -225,7 +225,7 @@ class TestBuildRegionPlanInputs:
         inputs = build_region_plan_inputs(
             registry, watt_time,
             JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1),
-            _constraints(t0, deadline_hours=2),
+            _constraints(t0 + timedelta(hours=1), deadline_hours=2),
         )
         actual = [point["value"] for region in inputs for point in region.forecast_points]
         assert actual == expected_values
@@ -253,3 +253,19 @@ def test_budget_needs_a_forecast_that_covers_the_job(samples: int, accepted: boo
     constraints = _constraints(t0, deadline_hours=4.0, carbon_budget_kg=1e6)
     assert (plan_static_job(job, constraints, [region]).best is not None) is accepted
     assert plan_dynamic_job(job, constraints, [region]).carbon_budget_met is accepted
+
+
+@pytest.mark.parametrize(("late_minutes", "kept"), [(5, 1), (6, 0)])
+def test_region_whose_forecast_starts_late_is_skipped(late_minutes: int, kept: int) -> None:
+    t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    registry = MagicMock()
+    registry.iter_plannable_aws_regions.return_value = [SimpleNamespace(
+        region_code="us-west-2", wt_regions=[("PACW", 1.0)], s_source=1.0,
+    )]
+    watt_time = MagicMock()
+    watt_time.get_forecast.return_value = {
+        "data": _forecast(t0 + timedelta(minutes=late_minutes), [100.0] * 4),
+    }
+    job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1)
+    inputs = build_region_plan_inputs(registry, watt_time, job, _constraints(t0, deadline_hours=2))
+    assert len(inputs) == kept

@@ -12,6 +12,7 @@ from rich.table import Table
 
 from carbonsight_cli.commands.job_setup import (
     ensure_job_inputs,
+    forecast_window_line,
     load_config,
     load_job_spec,
     load_registry,
@@ -77,6 +78,7 @@ def run_advise(
             f"{row.mapping_confidence:.2f}",
         )
     Console().print(table)
+    typer.echo(forecast_window_line(result.forecast_window))
 
     hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
     if hidden:

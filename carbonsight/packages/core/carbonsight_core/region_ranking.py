@@ -30,8 +30,14 @@ from carbonsight_core.mapping.registry import (
     is_plannable_aws_region,
     mapping_confidence,
 )
-from carbonsight_core.models import EstimateResult, ExcludedRegion, JobSpec, RegionRanking
-from carbonsight_core.watttime import WattTimeClient, WattTimeError
+from carbonsight_core.models import (
+    EstimateResult,
+    ExcludedRegion,
+    ForecastWindow,
+    JobSpec,
+    RegionRanking,
+)
+from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
 
 IMMEDIATE_BASELINE_POLICY = "immediate_ondemand_v1"
 _ENABLED_REGION_SKIP_REASON = "region not enabled for this AWS account"
@@ -88,10 +94,12 @@ class AwsRegionRankingService:
     ) -> RegionRanking:
         """Estimate every eligible region, then apply the policies in order."""
         excluded: list[ExcludedRegion] = []
+        start = datetime.now(UTC)
         rows = self.collect_estimates(
             job,
             use_spot=use_spot,
             region_pin=request.region_pin,
+            start=start,
             on_region_skip=lambda region, reason: excluded.append(
                 ExcludedRegion(region=region, rule="preflight", reason=reason)
             ),
@@ -99,7 +107,12 @@ class AwsRegionRankingService:
         for policy in self._policies:
             rows, dropped = policy.apply(rows, request)
             excluded += dropped
-        return RegionRanking(regions=rows, excluded=excluded)
+        window = ForecastWindow(
+            start_utc=start,
+            end_utc=start + timedelta(hours=job.duration_hours),
+            extrapolated_hours=max(0.0, job.duration_hours - MAX_FORECAST_HOURS),
+        )
+        return RegionRanking(regions=rows, excluded=excluded, forecast_window=window)
 
     def collect_estimates(
         self,
@@ -108,6 +121,7 @@ class AwsRegionRankingService:
         use_spot: bool = False,
         region_pin: str | None = None,
         on_region_skip: Callable[[str, str], None] | None = None,
+        start: datetime | None = None,
     ) -> list[EstimateResult]:
         """
         One pass over registry: optional enabled-region, quota, availability filters, then estimate.
@@ -131,6 +145,7 @@ class AwsRegionRankingService:
                     conf,
                     use_spot=use_spot,
                     energy_samples_mwh=energy_samples_mwh,
+                    start=start,
                 )
             )
         return estimates

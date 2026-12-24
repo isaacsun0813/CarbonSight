@@ -1,7 +1,25 @@
 """Pytest config; load dotenv for E2E if present."""
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+
+
+def forecast_from(
+    value_at_hour: Callable[[float], float], *, hours: float = 72, start: datetime | None = None,
+) -> dict:
+    """A 5-minute WattTime forecast, beginning now unless ``start`` is given."""
+    start = start or datetime.now(UTC)
+    return {"data": [
+        {"point_time": (start + timedelta(minutes=5 * i)).isoformat(), "value": value_at_hour(i / 12)}
+        for i in range(int(hours * 12))
+    ]}
+
+
+def flat_forecast(value: float, *, hours: float = 72) -> dict:
+    """A constant forecast beginning now."""
+    return forecast_from(lambda _: value, hours=hours)
 
 
 def pytest_configure(config: pytest.Config) -> None:

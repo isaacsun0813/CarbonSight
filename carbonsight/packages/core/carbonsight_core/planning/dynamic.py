@@ -698,7 +698,12 @@ class DynamicJob:
     def _forecast_carbon(self, region: RegionPlanInput, start: datetime, end: datetime) -> float:
         if end <= start:
             return 0.0
-        carbon, _, complete = forecast_window_carbon(self.job, region, start, end)
+        try:
+            carbon, _, complete = forecast_window_carbon(self.job, region, start, end)
+        except ValueError:
+            # A short poll can end before the first sample. Monitoring must go on,
+            # and the incomplete flag keeps the total from being reported.
+            carbon, complete = 0.0, False
         self.forecast_coverage_complete &= complete
         return carbon
 

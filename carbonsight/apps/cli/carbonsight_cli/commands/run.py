@@ -76,11 +76,12 @@ from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.scheduler import pick_lowest_carbon_start
 from carbonsight_core.spot_history import SpotObservationStore, StoredObservation
 from carbonsight_core.tracking import RunLedger
-from carbonsight_core.watttime import WattTimeClient, WattTimeError
+from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
 
 from carbonsight_cli.commands.job_setup import (
     carbonsight_block_from_task,
     ensure_job_inputs,
+    forecast_window_line,
     load_config,
     load_job_spec,
     load_registry,
@@ -1101,6 +1102,12 @@ def _maybe_echo_carbon_schedule(
     max_delay_hours = parse_duration_hours(max_delay)
     if max_delay_hours <= 0:
         return
+    if max_delay_hours + job.duration_hours > MAX_FORECAST_HOURS:
+        typer.echo(
+            f"Schedule: start times cannot be compared; delay plus duration exceeds "
+            f"the {MAX_FORECAST_HOURS}h forecast."
+        )
+        return
     try:
         chosen_entry = reg.get_entry("aws", region)
         if chosen_entry is None or not chosen_entry.wt_regions:
@@ -1337,6 +1344,7 @@ def _collect_launch_estimates(ctx: _LaunchContext) -> None:
             err=True,
         )
         raise typer.Exit(1)
+    typer.echo(forecast_window_line(ranking.forecast_window))
     ctx.estimates = ranking.regions
 
 

@@ -108,7 +108,7 @@ flowchart TD
 3. Build an **`AwsRegionRankingService`** (registry + **`WattTimeClient`**) and call **`rank`**. For each AWS region with a WattTime mapping it computes **`mapping_confidence`**, then **`JobCarbonEstimator.estimate_region`** → predicted kg CO₂ + rough USD cost. CLI and API both use the same service class.
 4. Drop regions without carbon data (`heuristics/missing_data.py`). CarbonSight never substitutes a default intensity. If no region has data, or WattTime rejects the login, stop with an error.
 5. Sort by **lowest CO₂ first** and apply **`--max-cost-premium`** (`heuristics/cost_ceiling.py`). Default 0.2 means “only show me regions that aren’t more than ~20% pricier than the cheapest option in our table.” Stops the table from being dominated by ultra-green but absurdly expensive regions unless I widen the premium.
-6. Print the Rich table or `--json`: `{"regions": [...], "excluded": [...]}`.
+6. Print the Rich table or `--json`: `{"regions": [...], "excluded": [...], "forecast_window": {...}}`.
 
 Implementation: `carbonsight/apps/cli/carbonsight_cli/commands/advise.py`.
 
@@ -314,7 +314,7 @@ Implementation: `carbonsight/packages/core/carbonsight_core/checkpoint.py` (core
 
 **Mixture** — sometimes one AWS region is modeled as split across two WattTime regions with weights. We take a **weighted average** of MOER, same idea as mixing two signals.
 
-**Forecast vs historical** — before launch we use whatever the API gives us for “near-term” (forecast path in code). After `run`, we can integrate **historical** points over the actual window for a more grounded number.
+**Forecast vs historical** — before launch we average the forecast over the job window. After `run`, we can integrate **historical** points over the actual window for a more grounded number.
 
 ---
 
@@ -348,6 +348,8 @@ family, so an explicit power-model variant does not establish matching launch su
 For each region-ranking request, we sample IT power **1000 times** (Monte Carlo) once for the job and reuse those samples across all candidate regions. Each region applies its own MOER, fetched outside the sampling loop. Sort the 1000 kg outcomes → **mean**, **p10**, **p90**. The range reflects the assumed utilization distribution, not validated confidence in actual emissions. GPU utilization is sampled uniformly from 60–90% unless supplied; CPU utilization is sampled uniformly from 40–60%. No normal distribution is imposed.
 
 **Cost** is separate: base $/GPU/hr × regional multiplier × count × hours. With `--spot` (default ON), cost uses either **live EC2 spot history** (when `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing`) via `describe_spot_price_history` (min across AZs, cached), or live/static on-demand × `SPOT_PRICE_FRACTION` (0.35) as fallback. With live pricing and `--no-spot`, on-demand cost uses **Pricing API** `get_products` (OnDemand terms only), mapped via `aws_pricing_locations`. Static tables remain the default when live pricing is off. IAM: `ec2:DescribeSpotPriceHistory`, `pricing:GetProducts`. It’s for **relative** ranking vs other regions, not a quote from AWS billing.
+
+**Forecast window:** each region is scored on its average forecast MOER over the whole job, starting at the moment of ranking (one hour when no `duration` is given). For a mapping with several grids it is the weighted sum of their averages. Power and hours are the same in every region, so this average decides the order. The average is over covered time; a region with more than 5 minutes uncovered counts as missing data. WattTime forecasts stop at 72h, so for longer jobs the remaining hours use the average of the forecast's last 24h (`heuristics/long_jobs.py`), and the output says how many hours were extrapolated. The p10 to p90 range covers power uncertainty only; it does not show whether one region reliably beats another.
 
 **Post-run:** historical MOER gets a **time-weighted** average across the window (WattTime points are ~5 min apart; we clip partial intervals at the edges). Power uses the shared deterministic expected-IT-power function, while the **grid** signal is historical. This remains an estimate, not metered energy.
 
