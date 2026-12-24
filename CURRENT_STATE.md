@@ -94,9 +94,11 @@ Relevant code:
 
 - **Input**: mapping registry JSON (default seeded file, or `--registry`)
 - **Behavior**: for each region, calls WattTime `region-from-loc` per site, builds mixture `wt_regions` (same logic as refresh), compares to stored values; reports **mapping confidence** per region
+- **Recency**: derived from the oldest site `last_verified_at` (up to 90 days scores 1.0, up to 365 days 0.5, otherwise 0). An unverified mapping is never labeled `High`. No shipped mapping is verified yet.
+- **Release check**: `--strict` also fails when the check is skipped, a region is not fully checked, or a region has no current verification date; `--json` adds `blockers`. It fails on the bundled registry until someone verifies it.
 - **Output**: human `OK` / `DRIFT` lines with confidence, or `--json` with `status` (`ok`, `drift`, or `skipped`)
-- **Exit codes**: `0` if no drift (or creds missing → skipped); `1` if drift detected
-- **Credentials**: if WattTime creds are missing, exits `0` with `status: skipped`
+- **Exit codes**: `0` if no drift (or creds missing → skipped); `1` if drift detected, the WattTime login is rejected, or `--strict` finds a blocker
+- **Credentials**: if WattTime creds are missing, exits `0` with `status: skipped` (`1` with `--strict`)
 
 Relevant code:
 
@@ -106,7 +108,7 @@ Relevant code:
 ### 4b) Refresh WattTime mappings (`carbonsight mappings refresh`)
 
 - **Input**: mapping registry JSON (default seeded file, or `--registry`); requires WattTime credentials
-- **Behavior**: calls `region-from-loc` per site, rebuilds `wt_regions` (including mixtures), sets `last_verified_at` and `s_recency` on success
+- **Behavior**: calls `region-from-loc` per site, rebuilds `wt_regions` (including mixtures), sets `last_verified_at` on each site that resolves
 - **Default**: dry-run (prints per-region diffs only)
 - **`--write`**: persist JSON to `--registry` path or `--out` (refuses to overwrite bundled `seed_registry.json` without `--out`)
 

@@ -9,12 +9,8 @@ from carbonsight_core.mapping.refresh import (
     build_wt_regions_from_site_codes,
     parse_wt_region_code,
 )
-from carbonsight_core.mapping.registry import (
-    Registry,
-    mapping_confidence,
-    mapping_confidence_label,
-)
-from carbonsight_core.watttime import WattTimeClient, WattTimeError
+from carbonsight_core.mapping.registry import Registry
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
 
 @dataclass
@@ -128,10 +124,8 @@ def validate_registry_mappings(registry: Registry, watt_time: WattTimeClient) ->
                 site_details.append(
                     SiteDriftDetail(site_id=site.site_id, live_wt_region=wt_region),
                 )
-            except WattTimeError as err:
-                msg = f"{entry.region_code} {site.site_id}: {err}"
-                drift_report.warnings.append(msg)
-                site_details.append(SiteDriftDetail(site_id=site.site_id, error=str(err)))
+            except WattTimeAuthError:
+                raise
             except Exception as err:
                 msg = f"{entry.region_code} {site.site_id}: {err}"
                 drift_report.warnings.append(msg)
@@ -152,13 +146,6 @@ def validate_registry_mappings(registry: Registry, watt_time: WattTimeClient) ->
         live_wt_regions = build_wt_regions_from_site_codes(site_wt_regions)
         stored_wt_regions = list(entry.wt_regions)
         drift = live_wt_regions != stored_wt_regions
-        confidence = mapping_confidence(
-            entry.s_source,
-            entry.s_geo,
-            entry.s_wt_stability,
-            entry.s_recency,
-        )
-
         drift_report.regions.append(
             RegionDriftResult(
                 provider=entry.provider,
@@ -166,8 +153,8 @@ def validate_registry_mappings(registry: Registry, watt_time: WattTimeClient) ->
                 stored_wt_regions=stored_wt_regions,
                 live_wt_regions=live_wt_regions,
                 drift=drift,
-                mapping_confidence=confidence,
-                confidence_label=mapping_confidence_label(confidence),
+                mapping_confidence=entry.confidence,
+                confidence_label=entry.confidence_label,
                 site_details=site_details,
             )
         )
@@ -178,3 +165,19 @@ def validate_registry_mappings(registry: Registry, watt_time: WattTimeClient) ->
             drift_report.regions_ok += 1
 
     return drift_report
+
+
+def release_blockers(registry: Registry, report: DriftReport) -> list[str]:
+    """Why this registry cannot ship; empty when every region is verified and matches WattTime."""
+    checked = {(region.provider, region.region_code): region for region in report.regions}
+    blockers: list[str] = [] if registry.all_regions() else ["registry has no regions"]
+    for entry in registry.all_regions():
+        name = f"{entry.provider}/{entry.region_code}"
+        result = checked.get((entry.provider, entry.region_code))
+        if result is None or any(site.error for site in result.site_details):
+            blockers.append(f"{name}: not fully checked")
+        if result is not None and result.drift:
+            blockers.append(f"{name}: drifted")
+        if entry.s_recency == 0:
+            blockers.append(f"{name}: no current verification date")
+    return blockers

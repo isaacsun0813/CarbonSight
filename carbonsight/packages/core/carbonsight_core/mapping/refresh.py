@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.watttime import WattTimeClient, WattTimeError
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
 
 @dataclass
@@ -75,8 +75,8 @@ def refresh_registry_mappings(registry: Registry, watt_time: WattTimeClient) -> 
                 )
                 site_codes.append(parse_wt_region_code(loc_response))
                 succeeded_site_ids.add(site.site_id)
-            except WattTimeError as err:
-                refresh_report.warnings.append(f"{entry.region_code} {site.site_id}: {err}")
+            except WattTimeAuthError:
+                raise
             except Exception as err:
                 refresh_report.warnings.append(f"{entry.region_code} {site.site_id}: {err}")
 
@@ -101,9 +101,6 @@ def refresh_registry_mappings(registry: Registry, watt_time: WattTimeClient) -> 
                 site.last_verified_at = today
 
         entry.wt_regions = new_wt_regions
-        if len(site_codes) == len(entry.sites):
-            entry.s_recency = 1.0
-
         refresh_report.changes.append(
             RegionRefreshChange(
                 provider=entry.provider,

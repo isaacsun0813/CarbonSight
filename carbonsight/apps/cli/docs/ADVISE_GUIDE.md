@@ -88,7 +88,7 @@ Table or JSON
 |------|--------|-----|
 | Duration | `parse_duration_hours` accepts `d`, `h`, `m`, `s` parts such as `1h30m` | Anything else is rejected instead of being read as another length. |
 | Registry fallback | `next((c for c in candidates if c.exists()), None)` | One expression, no loop variable, stops at first hit. |
-| Confidence | **`mapping_confidence`** from `registry` module | Single source of truth; shared with API. |
+| Confidence | **`CloudRegionEntry.confidence`** from `registry` module | Single source of truth; shared with API. |
 | Accelerators | Optional: extract `_parse_accelerators(acc)` | Clearer and testable in isolation; same speed. |
 | Rich | Top-level import | Cleaner (PEP 8); negligible cost unless you often use `--json`. |
 | List build | Keep `results.append(res)` in loop | No need to preallocate; list growth is amortized O(1). |

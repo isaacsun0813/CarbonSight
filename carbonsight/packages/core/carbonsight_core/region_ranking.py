@@ -28,7 +28,6 @@ from carbonsight_core.mapping.registry import (
     CloudRegionEntry,
     Registry,
     is_plannable_aws_region,
-    mapping_confidence,
 )
 from carbonsight_core.models import (
     EstimateResult,
@@ -131,9 +130,6 @@ class AwsRegionRankingService:
         estimates: list[EstimateResult] = []
         energy_samples_mwh: list[float] | None = None
         for entry in self._candidates(job, use_spot, region_pin, on_region_skip, require_mapping=True):
-            conf = mapping_confidence(
-                entry.s_source, entry.s_geo, entry.s_wt_stability, entry.s_recency
-            )
             if energy_samples_mwh is None:
                 energy_samples_mwh = self._estimator.sample_energy_mwh(job)
             estimates.append(
@@ -142,7 +138,7 @@ class AwsRegionRankingService:
                     entry.provider,
                     entry.region_code,
                     entry.wt_regions,
-                    conf,
+                    entry.confidence,
                     use_spot=use_spot,
                     energy_samples_mwh=energy_samples_mwh,
                     start=start,
