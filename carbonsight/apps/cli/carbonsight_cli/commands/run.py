@@ -19,16 +19,7 @@ from pathlib import Path
 
 import typer
 import yaml
-from carbonsight_core.checkpoint import (
-    CheckpointYamlPatch,
-    Framework,
-    apply_checkpoint_patch_to_yaml,
-    build_checkpoint_config,
-    build_checkpoint_yaml_patch,
-    detect_framework,
-    extract_script_path_from_run_command,
-    shim_local_path,
-)
+from carbonsight_core.checkpoint import DEFAULT_CKPT_MOUNT, Checkpoint
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
@@ -236,17 +227,17 @@ def build_patched_yaml_text(
     region: str,
     *,
     use_spot: bool = False,
-    ckpt_patch: CheckpointYamlPatch | None = None,
+    checkpoint: Checkpoint | None = None,
     force_on_demand: bool = False,
 ) -> str:
-    """SkyPilot-ready YAML text for one launch: cloud/region, spot flag, optional checkpoint patch."""
+    """SkyPilot-ready YAML text for one launch: cloud/region, spot flag, optional checkpointing."""
     data = dict(task) if isinstance(task, dict) else (yaml.safe_load(task.read_text()) or {})
     data["resources"] = dict(data.get("resources") or {})
     _apply_cloud_region_to_resources(
         data["resources"], cloud, region, use_spot=use_spot, force_on_demand=force_on_demand,
     )
-    if ckpt_patch is not None:
-        data = apply_checkpoint_patch_to_yaml(data, ckpt_patch)
+    if checkpoint is not None:
+        data = checkpoint.apply(data)
     return yaml.dump(
         strip_carbonsight_only_yaml_keys(data),
         default_flow_style=False,
@@ -462,17 +453,6 @@ class SkyRunner:
     def poll(self, handle: SkyHandle) -> SkyJobObservation:
         """A missing queue can also mean the cluster autodowned after success."""
         return self.job(handle) or SkyJobObservation(SkyStatus.UNKNOWN, None, None)
-
-    def aws_region(self, handle: SkyHandle) -> str | None:
-        records = self._json_output(["status", "--output", "json", handle.cluster_name])
-        if not isinstance(records, list):
-            return None
-        matches = [row for row in records if isinstance(row, dict) and row.get("name") == handle.cluster_name]
-        if len(matches) == 1 and str(matches[0].get("cloud")).lower() == "aws":
-            region = matches[0].get("region")
-            if isinstance(region, str) and region:
-                return region
-        return None
 
     def _json_output(self, command: Sequence[str]) -> object:
         try:
@@ -1158,10 +1138,9 @@ class LaunchOptions:
     use_spot: bool = True
     max_delay: str = "0h"
     db_path: Path | None = None
-    checkpoint: bool = True
+    checkpoint: bool = False
     checkpoint_bucket: str | None = None
     checkpoint_interval: int = 500
-    script_path: Path | None = None
     live_pricing: bool = False
     static_pricing: bool = False
     finish_by: datetime | None = None
@@ -1217,7 +1196,7 @@ class _LaunchContext:
     spot_instance_type: str = ""
     prices: PriceTable | None = None
     ordinary_spot_regions: list[str] = field(default_factory=list)
-    ckpt_patch: CheckpointYamlPatch | None = None
+    checkpoint: Checkpoint | None = None
 
     def _patched_yaml_for_launch(self, region: str, spot: bool) -> str:
         """SkyPilot YAML for one dynamic-loop launch in ``region``."""
@@ -1226,7 +1205,7 @@ class _LaunchContext:
             self.cloud,
             region,
             use_spot=spot,
-            ckpt_patch=self.ckpt_patch,
+            checkpoint=self.checkpoint,
             force_on_demand=not spot,
         )
 
@@ -1321,6 +1300,26 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 
     gpu_spec = aws_instance_for_job(job)
 
+    checkpoint = None
+    if options.checkpoint:
+        run_block = task.get("run")
+        if not isinstance(run_block, str) or not run_block.strip():
+            typer.echo("Error: --checkpoint needs a `run` command in the task YAML.", err=True)
+            raise typer.Exit(1)
+        bucket = options.checkpoint_bucket
+        storage = {"source": bucket} if bucket else {"name": f"carbonsight-ckpt-{task.get('name', 'carbonsight-job')}"}
+        checkpoint = Checkpoint(
+            storage={**storage, "mode": "MOUNT"},
+            directory=DEFAULT_CKPT_MOUNT,
+            save_steps=options.checkpoint_interval,
+        )
+        typer.echo("Your script must save to and load from CARBONSIGHT_CKPT_DIR itself.", err=True)
+    elif options.use_spot:
+        typer.echo(
+            "Warning: no --checkpoint. If AWS reclaims the Spot machine, the job restarts from the beginning.",
+            err=True,
+        )
+
     return _LaunchContext(
         yaml_path=yaml_path,
         task=task,
@@ -1337,7 +1336,9 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         effective_carbon_price=effective_carbon_price,
         max_delay_hours=max_delay_hours,
         use_spot=options.use_spot,
-        managed=options.managed,
+        # The deadline loop relaunches by itself; other Spot jobs need SkyPilot managed jobs to restart.
+        managed=options.managed or (options.use_spot and effective_finish_by is None),
+        checkpoint=checkpoint,
         spot_instance_type=job.instance_type or (gpu_spec.instance_type if gpu_spec else ""),
         prices=prices,
     )
@@ -1462,47 +1463,6 @@ def _record_plan(ctx: _LaunchContext, ledger: RunLedger) -> None:
         raise RuntimeError(f"Run {ctx.run_id} is no longer awaiting its plan")
 
 
-def _build_checkpoint_patch(ctx: _LaunchContext) -> None:
-    """Build the checkpoint YAML patch (if enabled) and resolve managed mode."""
-    options = ctx.options
-    if not options.checkpoint:
-        return
-    yaml_path = ctx.yaml_path
-    raw = ctx.task
-    script_source = ""
-    if options.script_path and options.script_path.is_file():
-        script_source = options.script_path.read_text()
-    else:
-        extracted = extract_script_path_from_run_command(raw.get("run", ""))
-        if extracted:
-            candidate = yaml_path.parent / extracted
-            if not candidate.is_file():
-                candidate = Path.cwd() / extracted
-            if candidate.is_file():
-                script_source = candidate.read_text()
-
-    framework = detect_framework(script_source) if script_source else Framework.UNKNOWN
-    task_name = raw.get("name", "carbonsight-job")
-    original_run = raw.get("run", "").strip()
-
-    ckpt_cfg = build_checkpoint_config(
-        task_name, framework,
-        save_interval_steps=options.checkpoint_interval,
-        bucket_uri=options.checkpoint_bucket,
-    )
-    ctx.ckpt_patch = build_checkpoint_yaml_patch(ckpt_cfg, original_run, shim_local_path())
-
-    # The dynamic loop owns recovery (unmanaged launches), so managed only applies to static runs.
-    if ctx.use_spot and not ctx.managed and ctx.effective_finish_by is None:
-        ctx.managed = True
-        typer.echo("Auto-enabling --managed for spot + checkpoint resilience.")
-
-    typer.echo(
-        f"Checkpoint: framework={framework.value}, "
-        f"storage={ckpt_cfg.storage_name or options.checkpoint_bucket}"
-    )
-
-
 def _ordered_spot_regions(
     ctx: _LaunchContext, eligible_regions: set[str] | None = None, *, fetch_scores: bool = True
 ) -> list[str]:
@@ -1555,7 +1515,7 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
     """Patch the YAML and run the selected launch mode (or a non-launch exit)."""
     options = ctx.options
     patched = build_patched_yaml_text(
-        ctx.task, ctx.cloud, ctx.region, use_spot=ctx.use_spot, ckpt_patch=ctx.ckpt_patch,
+        ctx.task, ctx.cloud, ctx.region, use_spot=ctx.use_spot, checkpoint=ctx.checkpoint,
         force_on_demand=not options.use_spot,
     )
     ordered_regions = ctx.ordinary_spot_regions
@@ -1583,7 +1543,7 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
         _require_sky_cli()
         typer.echo("\nValidating patched YAML with SkyPilot (`sky launch --dryrun`)...")
         exit_code = launch_skypilot_with_patched_yaml(
-            patched, managed=ctx.managed, yes=True, dryrun=True, cwd=sky_cwd,
+            patched, managed=False, yes=True, dryrun=True, cwd=sky_cwd,
         )
         if exit_code == 0:
             typer.echo("SkyPilot accepted the patched YAML.")
@@ -1595,9 +1555,6 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
         smoke_data["run"] = "echo 'carbonsight sky-smoke ok'\n"
         smoke_data.pop("file_mounts", None)
         smoke_data.pop("envs", None)
-        setup = smoke_data.get("setup")
-        if isinstance(setup, str) and "/ckpt" in setup:
-            smoke_data["setup"] = "echo 'carbonsight sky-smoke setup'\n"
         smoke_yaml = yaml.dump(smoke_data, default_flow_style=False, sort_keys=False)
         typer.echo("\nSky smoke test: minimal job with `sky launch --down` (auto teardown)...")
         exit_code = launch_skypilot_with_patched_yaml(
@@ -1681,7 +1638,6 @@ def _execute_foreground_launch(ctx: _LaunchContext, patched: str, sky_cwd: Path)
         typer.echo(outcome.detail, err=True)
 
     runner = SkyRunner(ctx._patched_yaml_for_launch, cwd=sky_cwd, run_id=ctx.run_id)
-    region = handle.region if len(ctx.ordinary_spot_regions) <= 1 else ""
     observation = None
     try:
         observation = runner.job(handle, managed=True) if ctx.managed else runner.job(handle)
@@ -1689,19 +1645,13 @@ def _execute_foreground_launch(ctx: _LaunchContext, patched: str, sky_cwd: Path)
             observation = _validate_task_interval(
                 observation, submitted_at, clock(), require_start=not ctx.managed,
             )
-        if ctx.managed:
-            region = handle.region
-        if not region and not ctx.managed:
-            actual_region = runner.aws_region(handle)
-            if actual_region in ctx.ordinary_spot_regions:
-                region = actual_region
     except KeyboardInterrupt:
         outcome.interrupted = True
         outcome.exit_code = 130
         outcome.status = "interrupted"
 
     if observation is not None:
-        outcome.segments.append((region, mode.value, observation.start, observation.end))
+        outcome.segments.append((handle.region, mode.value, observation.start, observation.end))
         outcome.status = {
             SkyStatus.SUCCEEDED: "completed",
             SkyStatus.FAILED: "failed",
@@ -1726,25 +1676,23 @@ def _execute_foreground_launch(ctx: _LaunchContext, patched: str, sky_cwd: Path)
     return outcome
 
 
-def _require_sky_observations(*, status_required: bool) -> None:
-    commands = ("queue", "status") if status_required else ("queue",)
-    for command in commands:
-        try:
-            help_result = subprocess.run(
-                ["sky", command, "--help"], capture_output=True, text=True, timeout=15,
-            )
-            supported = help_result.returncode == 0 and bool(
-                re.search(r"--output[^\n]*\bjson\b", help_result.stdout, re.IGNORECASE)
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            supported = False
-        if not supported:
-            typer.echo(
-                f"SkyPilot needs `sky {command} --output json` for observed execution. "
-                "Upgrade SkyPilot (for example to 0.14.2 or later).",
-                err=True,
-            )
-            raise typer.Exit(1)
+def _require_sky_observations() -> None:
+    try:
+        help_result = subprocess.run(
+            ["sky", "queue", "--help"], capture_output=True, text=True, timeout=15,
+        )
+        supported = help_result.returncode == 0 and bool(
+            re.search(r"--output[^\n]*\bjson\b", help_result.stdout, re.IGNORECASE)
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        supported = False
+    if not supported:
+        typer.echo(
+            "SkyPilot needs `sky queue --output json` for observed execution. "
+            "Upgrade SkyPilot (for example to 0.14.2 or later).",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 def _require_launch_capabilities(ctx: _LaunchContext) -> None:
@@ -1752,11 +1700,8 @@ def _require_launch_capabilities(ctx: _LaunchContext) -> None:
     if not options.executing:
         return
     _require_sky_cli()
-    managed = ctx.effective_finish_by is None and (ctx.managed or (ctx.use_spot and options.checkpoint))
-    if not managed:
-        _require_sky_observations(
-            status_required=ctx.effective_finish_by is None and ctx.use_spot and len(ctx.estimates) > 1,
-        )
+    if ctx.effective_finish_by is not None or not ctx.managed:
+        _require_sky_observations()
 
 
 def _plan_and_dispatch(ctx: _LaunchContext, ledger: RunLedger | None = None) -> ExecutionResult | None:
@@ -1765,7 +1710,6 @@ def _plan_and_dispatch(ctx: _LaunchContext, ledger: RunLedger | None = None) -> 
     _select_region(ctx)
     if ledger is not None:
         _record_plan(ctx, ledger)
-    _build_checkpoint_patch(ctx)
     return _dispatch_launch(ctx)
 
 
@@ -1843,9 +1787,9 @@ def run_cmd(
         None, "--db", help="SQLite DB path for run tracking (default: ~/.carbonsight/runs.db).",
     ),
     checkpoint: bool = typer.Option(
-        True,
+        False,
         "--checkpoint/--no-checkpoint",
-        help="Enable checkpoint resilience for spot training (default: on).",
+        help="Mount checkpoint storage and pass stop signals to your script (default: off).",
     ),
     checkpoint_bucket: str | None = typer.Option(
         None,
@@ -1855,7 +1799,7 @@ def run_cmd(
     checkpoint_interval: int = typer.Option(
         500,
         "--checkpoint-interval",
-        help="Save checkpoint every N training steps.",
+        help="Sets CARBONSIGHT_SAVE_STEPS for your script.",
     ),
     live_pricing: bool = typer.Option(
         False,

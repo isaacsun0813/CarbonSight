@@ -138,10 +138,23 @@ def eval_epoch(
     return total_loss / max(n, 1)
 
 
-def save_checkpoint(model: nn.Module, path: Path) -> None:
+def save_checkpoint(model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), path)
-    print(f"checkpoint saved: {path}")
+    partial = path.with_name(path.name + ".tmp")
+    torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "epoch": epoch}, partial)
+    os.replace(partial, path)
+    print(f"checkpoint saved: {path} (epoch {epoch})")
+
+
+def load_checkpoint(model: nn.Module, optimizer: torch.optim.Optimizer, path: Path, device: torch.device) -> int:
+    """Restore ``model`` and ``optimizer`` from ``path``; return the last finished epoch (0 if none)."""
+    if not path.exists():
+        return 0
+    state = torch.load(path, map_location=device, weights_only=True)
+    model.load_state_dict(state["model"])
+    optimizer.load_state_dict(state["optimizer"])
+    print(f"resumed from {path} after epoch {state['epoch']}")
+    return state["epoch"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -188,10 +201,10 @@ def main() -> None:
 
     pin = device.type == "cuda"
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=pin,
+        train_ds, batch_size=args.batch_size, shuffle=True, pin_memory=pin,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=pin,
+        val_ds, batch_size=args.batch_size, shuffle=False, pin_memory=pin,
     )
 
     model = PriceRNN(args.hidden_size, args.num_layers).to(device)
@@ -199,31 +212,35 @@ def main() -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     ckpt_dir = os.environ.get("CARBONSIGHT_CKPT_DIR")
-    ckpt_path = Path(ckpt_dir) / "model.pt" if ckpt_dir else None
+    ckpt_path = Path(ckpt_dir) / "checkpoint.pt" if ckpt_dir else None
+    completed = load_checkpoint(model, optimizer, ckpt_path, device) if ckpt_path else 0
 
-    def _on_sigint(signum: int, frame: object) -> None:
-        if ckpt_path is not None:
-            save_checkpoint(model, ckpt_path)
-        raise SystemExit(128 + signum)
+    # Only record the signal: the model and optimizer may be half updated inside an epoch.
+    stop_signals: list[int] = []
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, lambda received, frame: stop_signals.append(received))
 
-    signal.signal(signal.SIGINT, _on_sigint)
-
-    for epoch in range(1, args.epochs + 1):
+    for epoch in range(completed + 1, args.epochs + 1):
+        if stop_signals:
+            break
         if time.monotonic() >= deadline:
             print(f"time budget reached after {epoch - 1} epochs")
             break
         train_mae = train_one_epoch(model, train_loader, criterion, optimizer, device)
         val_mae = eval_epoch(model, val_loader, criterion, device)
+        completed = epoch
         elapsed_min = (time.monotonic() - start) / 60.0
         print(
             f"epoch={epoch:03d} train_mae={train_mae:.6f} val_mae={val_mae:.6f} "
             f"elapsed_min={elapsed_min:.1f}"
         )
         if ckpt_path is not None and epoch % 10 == 0:
-            save_checkpoint(model, ckpt_path)
+            save_checkpoint(model, optimizer, completed, ckpt_path)
 
     if ckpt_path is not None:
-        save_checkpoint(model, ckpt_path)
+        save_checkpoint(model, optimizer, completed, ckpt_path)
+    if stop_signals:
+        sys.exit(128 + stop_signals[0])
 
     elapsed_min = (time.monotonic() - start) / 60.0
     print(f"done in {elapsed_min:.1f} min")

@@ -123,9 +123,9 @@ def train_cmd(
         None, "--db", help="SQLite DB path for run tracking (default: ~/.carbonsight/runs.db).",
     ),
     checkpoint: bool = typer.Option(
-        True,
+        False,
         "--checkpoint/--no-checkpoint",
-        help="Enable checkpoint resilience for spot training (default: on).",
+        help="Mount checkpoint storage and pass stop signals to your script (default: off).",
     ),
     checkpoint_bucket: str | None = typer.Option(
         None,
@@ -135,7 +135,7 @@ def train_cmd(
     checkpoint_interval: int = typer.Option(
         500,
         "--checkpoint-interval",
-        help="Save checkpoint every N training steps.",
+        help="Sets CARBONSIGHT_SAVE_STEPS for your script.",
     ),
     live_pricing: bool = typer.Option(
         False,
@@ -207,7 +207,6 @@ def train_cmd(
                     checkpoint=checkpoint,
                     checkpoint_bucket=checkpoint_bucket,
                     checkpoint_interval=checkpoint_interval,
-                    script_path=script,
                     live_pricing=live_pricing,
                     static_pricing=static_pricing,
                     finish_by=parse_finish_by(finish_by) if finish_by else None,
