@@ -22,7 +22,7 @@ from carbonsight_core.estimator.pricing import configure_pricing
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.models import JobSpec, RegionRanking
+from carbonsight_core.models import ForecastWindow, JobSpec, RegionRanking
 from carbonsight_core.paths import (
     carbonsight_package_root_from_cli_command_file,
     resolve_registry_json_file,
@@ -336,3 +336,10 @@ def rank_or_exit(
         if skipped.rule != "cost_ceiling":
             typer.echo(f"  Skipping {skipped.region}: {skipped.reason}", err=True)
     return ranking
+
+
+def forecast_window_line(window: ForecastWindow) -> str:
+    line = f"Forecast window: {window.start_utc:%Y-%m-%d %H:%M} to {window.end_utc:%Y-%m-%d %H:%M} UTC"
+    if window.extrapolated_hours:
+        line += f" (last {window.extrapolated_hours:g}h extrapolated from the forecast's final 24h)"
+    return line

@@ -27,6 +27,7 @@ from carbonsight_core.mapping.registry import CloudRegionEntry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import LB_TO_KG, WattTimeError
+from conftest import flat_forecast
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -409,9 +410,9 @@ def test_ranking_reuses_job_energy_samples_across_regions_but_not_requests() -> 
         CloudRegionEntry(provider="aws", region_code=region, display_name=region, wt_regions=[(grid, 1.0)])
         for region, grid in [("us-east-1", "clean"), ("eu-north-1", "dirty")]
     ]
-    wt.get_forecast.side_effect = lambda grid, **kwargs: {
-        "data": [{"value": 100.0 if grid == "clean" else 200.0}],
-    }
+    wt.get_forecast.side_effect = lambda grid, **kwargs: flat_forecast(
+        100.0 if grid == "clean" else 200.0,
+    )
     ranking = AwsRegionRankingService(registry, wt)
     with patch(
         "carbonsight_core.estimator.carbon_model.sample_power_params", wraps=sample_power_params,

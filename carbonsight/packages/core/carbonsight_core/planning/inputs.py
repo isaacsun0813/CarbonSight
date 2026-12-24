@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import math
 
-from carbonsight_core.estimator.carbon_model import MOER_PERIOD_SECONDS
+from carbonsight_core.estimator.carbon_model import MAX_MOER_GAP_SECONDS, sample_period
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.types import PlanConstraints, RegionPlanInput
+from carbonsight_core.planning.utility import parse_forecast_utc
 from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
 
 
@@ -65,14 +66,12 @@ def build_region_plan_inputs(
             }
             for point_time in point_times
         ]
+        points.sort(key=lambda p: p["point_time"])
+        first = parse_forecast_utc(points[0]["point_time"])
+        if (first - constraints.now_utc).total_seconds() > MAX_MOER_GAP_SECONDS:
+            continue
         try:
-            periods = [
-                float(forecast.get(
-                    "data_point_period_seconds",
-                    (forecast.get("meta") or {}).get("data_point_period_seconds", MOER_PERIOD_SECONDS),
-                ))
-                for _, forecast in forecasts
-            ]
+            periods = [sample_period(forecast) for _, forecast in forecasts]
             common_period = min(periods) if all(math.isfinite(period) and period > 0 for period in periods) else None
         except (TypeError, ValueError, OverflowError):
             common_period = None
@@ -80,7 +79,7 @@ def build_region_plan_inputs(
             RegionPlanInput(
                 cloud_region=entry.region_code,
                 watttime_regions=list(entry.wt_regions),
-                forecast_points=sorted(points, key=lambda p: p["point_time"]),
+                forecast_points=points,
                 mapping_confidence=entry.s_source,
                 forecast_period_seconds=common_period,
             )

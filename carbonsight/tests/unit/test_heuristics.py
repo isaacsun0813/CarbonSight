@@ -1,16 +1,19 @@
 """Ranking rules, and the service and API paths that apply them."""
 
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from carbonsight_cli.main import app
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
+from carbonsight_core.heuristics.long_jobs import LastDayExtrapolation
 from carbonsight_core.heuristics.missing_data import MissingDataPolicy, NoCarbonDataError
 from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeError
+from conftest import flat_forecast
 from typer.testing import CliRunner
 
 
@@ -61,7 +64,7 @@ def _forecast(failure: type[Exception] | None):
     def get_forecast(grid, **kwargs):
         if failure is not None and (failure is WattTimeAuthError or grid == "DOWN"):
             raise failure("boom")
-        return {"data": [{"value": 5000.0}]}
+        return flat_forecast(5000.0)
 
     return get_forecast
 
@@ -111,7 +114,7 @@ def test_api_reports_missing_data(monkeypatch, tmp_path, case, status):
             raise WattTimeAuthError("rejected")
         if case == "no_data" or grid == "DOWN":
             raise WattTimeError("boom")
-        return {"data": [{"value": 100.0}]}
+        return flat_forecast(100.0)
 
     monkeypatch.setattr(recommendations, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=get_forecast))
     response = TestClient(app).post("/v1/recommendations", json={})
@@ -120,6 +123,13 @@ def test_api_reports_missing_data(monkeypatch, tmp_path, case, status):
         body = response.json()
         assert [row["cloud_region"] for row in body["regions"]] == ["eu-north-1"]
         assert [row["region"] for row in body["excluded"]] == ["us-east-1"]
+        assert body["forecast_window"]["extrapolated_hours"] == 0
+
+
+def test_long_jobs_reuse_the_last_day_of_the_forecast():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(hours=72)
+    assert LastDayExtrapolation().reference_window(start, end) == (end - timedelta(hours=24), end)
 
 
 @pytest.mark.parametrize("command", ["advise", "run", "train", "plan-static"])

@@ -128,7 +128,9 @@ Optional: `--gpu-util 0.72` or `--nvidia-smi` to anchor GPU power (see `examples
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
 | `carbonsight backtest run [--json]` | Synthetic MOER/price policy experiment |
 
-`advise --json` prints `{"regions": [...], "excluded": [...]}`. Regions are greenest first; each excluded entry has `region`, `rule` (`preflight`, `missing_data` or `cost_ceiling`) and `reason`. `advise` and `run` exit `1` when the WattTime login is rejected, when no region has carbon data, or when nothing is left to rank. A region pinned in the YAML can still launch without a forecast (carbon `unknown`) if there is no deadline or carbon budget.
+`advise` and `run` rank on each grid's average forecast MOER over the whole job and print the window, for example `Forecast window: 2026-01-01 00:00 to 2026-01-06 00:00 UTC (last 48h extrapolated from the forecast's final 24h)`. WattTime forecasts stop at 72h.
+
+`advise --json` prints `{"regions": [...], "excluded": [...], "forecast_window": {...}}`. Regions are greenest first; each excluded entry has `region`, `rule` (`preflight`, `missing_data` or `cost_ceiling`) and `reason`. `advise` and `run` exit `1` when the WattTime login is rejected, when no region has carbon data, or when nothing is left to rank. A region pinned in the YAML can still launch without a forecast (carbon `unknown`) if there is no deadline or carbon budget.
 
 For an ordinary Spot job with flexible placement, CarbonSight gives SkyPilot up to five affordable AWS regions in estimated emissions order. An explicit AWS region limits placement to that region. CarbonSight rejects zone pins and user-supplied `ordered` or `any_of` alternatives before launching. For an explicit EC2 instance type, fresh placement scores can break emissions ties. A multi-region launch reports the planned estimate and omits the post-run estimate when the actual region is unknown. Deadline runs monitor attempts individually so the scheduler can reconsider the remaining time after a capacity rejection.
 

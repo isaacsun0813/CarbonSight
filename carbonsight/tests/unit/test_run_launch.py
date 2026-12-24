@@ -17,6 +17,7 @@ from carbonsight_core.models import EstimateResult
 from carbonsight_core.region_ranking import IMMEDIATE_BASELINE_POLICY
 from carbonsight_core.tracking import RunLedger
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeError
+from conftest import flat_forecast
 from typer.testing import CliRunner
 
 JOB_YAML = {
@@ -168,7 +169,7 @@ def test_persisted_plan_requires_forecast_carbon(harness, monkeypatch, capsys, f
     def forecast(*args, **kwargs):
         if forecast_timeout:
             raise WattTimeError("forecast timed out")
-        return {"data": [{"value": 100}]}
+        return flat_forecast(100)
 
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
     monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))

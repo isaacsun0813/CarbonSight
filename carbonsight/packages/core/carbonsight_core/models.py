@@ -85,11 +85,20 @@ class ExcludedRegion(BaseModel):
     reason: str
 
 
+class ForecastWindow(BaseModel):
+    """The job window every ranked region was averaged over."""
+
+    start_utc: datetime
+    end_utc: datetime
+    extrapolated_hours: float = 0.0
+
+
 class RegionRanking(BaseModel):
     """Ranked regions, greenest first, plus what was left out."""
 
     regions: list[EstimateResult]
     excluded: list[ExcludedRegion]
+    forecast_window: ForecastWindow
 
 
 class ActualRunResult(BaseModel):

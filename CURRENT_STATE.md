@@ -136,7 +136,7 @@ The API mirrors the CLI “advise” flow and exposes minimal endpoints.
   - `uvicorn carbonsight_api.main:app --reload`
 - **Endpoints**:
   - `GET /health`
-  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...]}` (`503` for a missing registry, missing or rejected WattTime credentials, or no carbon data)
+  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for a missing registry, missing or rejected WattTime credentials, or no carbon data)
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
   - `POST /v1/mappings/revalidate`: runs mapping drift validation (same core as CLI `mappings validate`); returns JSON with `status` (`ok` / `drift`); `503` without WattTime creds
   - `POST /v1/runs` / `GET /v1/runs/{run_id}`: in-memory “runs store” (no Postgres wired yet)

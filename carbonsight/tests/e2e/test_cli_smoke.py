@@ -168,6 +168,7 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
         from pathlib import Path
         import httpx
         from carbonsight_cli.commands import run
+        from carbonsight_core import region_ranking
         directory = Path(os.environ["STUB_DIRECTORY"])
         start = datetime(2026, 1, 1, tzinfo=UTC)
         class Clock(datetime):
@@ -175,7 +176,7 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
             def now(cls, tz=None):
                 value = start + timedelta(hours=int((directory / "launch.json").exists()))
                 return value.astimezone(tz) if tz else value.replace(tzinfo=None)
-        run.datetime = Clock
+        run.datetime = region_ranking.datetime = Clock
         run.get_spot_placement_scores = lambda *args: {}
         def request(self, method, url, **kwargs):
             path = httpx.URL(url).path
