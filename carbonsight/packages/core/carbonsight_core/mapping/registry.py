@@ -8,9 +8,12 @@ Confidence: 0.35*S_source + 0.25*S_geo + 0.25*S_wt_stability + 0.15*S_recency
 
 import json
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+
+from carbonsight_core.heuristics.mapping_recency import MappingRecency
 
 
 class CloudSite(BaseModel):
@@ -47,7 +50,19 @@ class CloudRegionEntry(BaseModel):
     s_source: float = 0.8
     s_geo: float = 0.8
     s_wt_stability: float = 1.0
-    s_recency: float = 0.8
+
+    @property
+    def s_recency(self) -> float:
+        return MappingRecency().score([site.last_verified_at for site in self.sites], date.today())
+
+    @property
+    def confidence(self) -> float:
+        return mapping_confidence(self.s_source, self.s_geo, self.s_wt_stability, self.s_recency)
+
+    @property
+    def confidence_label(self) -> str:
+        label = mapping_confidence_label(self.confidence)
+        return "Medium" if label == "High" and self.s_recency == 0 else label
 
 
 class MappingResult(BaseModel):
@@ -115,7 +130,6 @@ class Registry:
                     s_source=float(r.get("s_source", 0.8)),
                     s_geo=float(r.get("s_geo", 0.8)),
                     s_wt_stability=float(r.get("s_wt_stability", 1.0)),
-                    s_recency=float(r.get("s_recency", 0.8)),
                 )
             else:
                 entry = CloudRegionEntry.model_validate(r)
@@ -127,13 +141,12 @@ class Registry:
         entry = self._regions.get(key)
         if not entry:
             return None
-        conf = mapping_confidence(entry.s_source, entry.s_geo, entry.s_wt_stability, entry.s_recency)
         return MappingResult(
             cloud=entry.provider,
             cloud_region=entry.region_code,
             watttime_regions=entry.wt_regions or [],
-            confidence=conf,
-            label=mapping_confidence_label(conf),
+            confidence=entry.confidence,
+            label=entry.confidence_label,
         )
 
     def get_entry(self, provider: str, region_code: str) -> CloudRegionEntry | None:
@@ -182,7 +195,6 @@ def entry_to_json_dict(entry: CloudRegionEntry) -> dict:
         "s_source": entry.s_source,
         "s_geo": entry.s_geo,
         "s_wt_stability": entry.s_wt_stability,
-        "s_recency": entry.s_recency,
     }
 
 

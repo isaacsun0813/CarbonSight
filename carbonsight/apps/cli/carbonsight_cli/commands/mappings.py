@@ -10,6 +10,7 @@ from carbonsight_core.mapping.registry import Registry, write_registry_json
 from carbonsight_core.mapping.validate import (
     DriftReport,
     drift_report_to_dict,
+    release_blockers,
     skipped_drift_report_to_dict,
     validate_registry_mappings,
 )
@@ -18,7 +19,7 @@ from carbonsight_core.paths import (
     registry_json_path,
     resolve_registry_json_file,
 )
-from carbonsight_core.watttime import WattTimeClient
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
 mappings_group = typer.Typer(help="Mapping registry and drift checks")
 
@@ -74,6 +75,9 @@ def _print_refresh_report(refresh_report: RefreshReport) -> None:
 def validate(
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
     json_out: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
+    strict: bool = typer.Option(
+        False, "--strict", help="Release check: also fail on skipped, unchecked or unverified regions",
+    ),
 ) -> None:
     """Run drift checks (region-from-loc vs stored); print diff and confidence."""
     package_root = carbonsight_package_root_from_cli_command_file(Path(__file__))
@@ -90,23 +94,39 @@ def validate(
             "Set WATTTIME_USERNAME and WATTTIME_PASSWORD to validate against live API."
         )
         if json_out:
-            typer.echo(json.dumps(skipped_drift_report_to_dict(skip_msg)))
+            payload = skipped_drift_report_to_dict(skip_msg)
+            if strict:
+                payload["blockers"] = ["drift check skipped: no WattTime credentials"]
+            typer.echo(json.dumps(payload))
         else:
             typer.echo(skip_msg, err=True)
-            typer.echo("OK (no drift check without credentials).")
-        raise typer.Exit(0)
+            if strict:
+                typer.echo("BLOCKER: drift check skipped: no WattTime credentials", err=True)
+            else:
+                typer.echo("OK (no drift check without credentials).")
+        raise typer.Exit(1 if strict else 0)
 
     registry = Registry()
     registry.load_json(registry_path)
     watt_time = WattTimeClient(config)
-    drift_report = validate_registry_mappings(registry, watt_time)
+    try:
+        drift_report = validate_registry_mappings(registry, watt_time)
+    except WattTimeAuthError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from None
+    blockers = release_blockers(registry, drift_report) if strict else []
 
     if json_out:
-        typer.echo(json.dumps(drift_report_to_dict(drift_report)))
+        payload = drift_report_to_dict(drift_report)
+        if strict:
+            payload["blockers"] = blockers
+        typer.echo(json.dumps(payload))
     else:
         _print_drift_report(drift_report)
+        for blocker in blockers:
+            typer.echo(f"BLOCKER: {blocker}", err=True)
 
-    if drift_report.has_drift:
+    if drift_report.has_drift or blockers:
         raise typer.Exit(1)
 
 
@@ -133,7 +153,11 @@ def refresh(
     registry = Registry()
     registry.load_json(registry_path)
     watt_time = WattTimeClient(config)
-    refresh_report = refresh_registry_mappings(registry, watt_time)
+    try:
+        refresh_report = refresh_registry_mappings(registry, watt_time)
+    except WattTimeAuthError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from None
     _print_refresh_report(refresh_report)
 
     if not write:
