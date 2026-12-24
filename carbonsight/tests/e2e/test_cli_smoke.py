@@ -284,7 +284,6 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
     assert "duration" not in launch["task"] and "carbonsight" not in launch["task"]
     assert launch["task"]["name"] == f"cs-{row['run_id']}"
     assert launch["task"]["resources"]["use_spot"] is True
-    assert "Auto-enabling --managed" in output
     history = invoke("history", "--db", str(db))
     report = invoke("report", "--db", str(db))
     assert "Carbon compared: 1 | Cost compared: 1" in history

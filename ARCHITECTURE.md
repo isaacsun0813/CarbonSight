@@ -199,7 +199,7 @@ resources uses forecast carbon when GPU prices are unavailable.
 
 ### Dynamic planner (`finish_by`)
 
-When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and can re-decide after a structured preemption event or confirmed Spot capacity rejection (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
+When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and can re-decide after a structured preemption event or confirmed Spot capacity rejection (with `--checkpoint`, the script resumes from its own checkpoint). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
 
 **Spot lifetime prior (honesty).** The planner needs an expected spot lifetime per region. The baseline (`ASSUMED_SPOT_MEAN_LIFETIME_HOURS`, 4h) is a placeholder, **not** AWS data. The CLI labels whether estimates come from assumptions, pooled history, or regional history, and whether Advisor bands influence the prior. Preemptions in the advisory simulation are labeled "simulated preemption" and are never recorded. Real observations accumulate in a local SQLite table (`spot_observations`, default `~/.carbonsight/runs.db`, override `--db` / `CARBONSIGHT_DB`; module `carbonsight_core/spot_history.py`, no auth beyond a stub `StoreAuthenticator`): spot launch results (`launch`), observed preemptions (`preemption`) and probes (`probe`). On the next run that history is replayed into the survival model (`planning/survival.py`); a streak is closed as right-censored, not chained, when the run changes or an optional max gap is exceeded. Lifetime buckets default to 0.25h; that resolution does not establish the precision of sparse observations. Confirmed capacity failures count as unavailable. Earlier versions also recorded other launch errors as unavailable, so historical observations may include configuration failures.
 
@@ -225,11 +225,10 @@ Without `finish_by`, `run` uses the immediate greenest-region ranking. Optional
 - **`--sky-smoke`** — minimal echo job with `sky launch --down` (provision + auto teardown)
 
 Unmanaged execution uses a dedicated cluster name and a structured SkyPilot
-queue record scoped to that cluster and job ID. Ordered placement also needs
-structured cluster status to identify the actual region. The CLI checks these
-capabilities locally before provisioning, including optional Spot probes.
-SkyPilot 0.14.2 provides these JSON interfaces. An older interface that lacks
-them can still launch managed jobs, with post-run observations unavailable.
+queue record scoped to that cluster and job ID. The CLI checks this
+capability locally before provisioning, including optional Spot probes.
+SkyPilot 0.14.2 provides this JSON interface. An older interface that lacks
+it can still launch managed jobs, with post-run observations unavailable.
 
 Post-run duration comes from SkyPilot task start and end timestamps. Deadline
 runs sum each observed task window in its region and purchase mode, excluding
@@ -277,20 +276,17 @@ and stored separately from the decision snapshot.
 
 ## Checkpoint resilience for spot training
 
-When `--spot` (default ON) and `--checkpoint` (default ON), CarbonSight wraps the training command with automatic checkpoint saving and resume. The flow:
+A Spot run without a deadline uses `sky jobs launch`, so SkyPilot relaunches an interrupted job. Checkpointing is separate and off by default. With `--checkpoint`:
 
-1. **Framework detection** (`checkpoint.py`): `ast.parse` scans the user's script for imports — `transformers` → HuggingFace, `lightning`/`pytorch_lightning` → Lightning, `torch` → raw PyTorch.
-2. **SkyPilot Storage mount**: persistent cloud storage (auto-managed S3 bucket via SkyPilot's Storage abstraction) is mounted at `/ckpt`. Survives preemption and re-provisioning.
-3. **Shim wrapper** (`checkpoint_shim.py`): standalone script uploaded to the remote instance via `file_mounts`. It:
-   - Scans `/ckpt` for existing checkpoints and injects `--resume_from_checkpoint` (HF) or `--ckpt_path` (Lightning) on resume
-   - Injects framework-specific save args on first run (`--output_dir /ckpt --save_strategy steps --save_steps 500` for HF)
-   - Registers a SIGTERM handler that sends SIGINT to the child process (frameworks handle SIGINT for graceful checkpoint save)
-   - Waits up to 110s for graceful shutdown before terminating
-4. **Managed spot** (`sky jobs launch`): auto-enabled when spot + checkpoint are both on. SkyPilot re-provisions and re-runs after preemption; the shim finds the latest checkpoint and resumes.
+1. **Storage**: SkyPilot Storage is mounted at `/ckpt`, and survives re-provisioning.
+2. **Environment**: the task gets `CARBONSIGHT_CKPT_DIR` and `CARBONSIGHT_SAVE_STEPS`. No flags are added to the user's command; the script saves and loads its own checkpoints.
+3. **Wrapper** (`checkpoint_shim.py`, uploaded through `file_mounts`): runs the unchanged `run` block with `bash -c` in a new process group. It passes SIGTERM or SIGINT to the whole group, waits up to 110s for the group to empty, then kills it. After a signal it exits `128 + signal`, never 0, because SkyPilot does not relaunch a managed job that exited 0. Otherwise it exits with the block's own code.
 
-The shim is Python 3.8+ compatible with zero external dependencies (it runs on whatever the remote instance has).
+The whole group gets the signal, including helpers such as `tee` in a pipeline and data loader workers, which stop unless they ignore it. Saving on the signal is best effort, since nothing reads AWS's Spot interruption notice; periodic saves are the real protection. A real preemption has not been tested.
 
-Implementation: `carbonsight/packages/core/carbonsight_core/checkpoint.py` (core), `checkpoint_shim.py` (remote shim).
+The wrapper uses only the standard library and Python 3.8 syntax.
+
+Implementation: `carbonsight/packages/core/carbonsight_core/checkpoint.py` (core), `checkpoint_shim.py` (remote wrapper).
 
 ---
 
@@ -385,7 +381,7 @@ These are public list prices. Private discounts, Savings Plans and credits are n
 | Time-shift scheduling | `.../scheduler.py` |
 | Job planning (static + dynamic, finish-by) | `.../planning/` |
 | Persistent run ledger (SQLite) | `.../tracking.py` |
-| Checkpoint core (framework detect, YAML patch) | `.../checkpoint.py` |
+| Checkpoint core (task YAML changes) | `.../checkpoint.py` |
 | Checkpoint shim (remote SIGTERM wrapper) | `.../checkpoint_shim.py` |
 | CLI commands | `carbonsight/apps/cli/carbonsight_cli/commands/` |
 | API routes | `carbonsight/apps/api/carbonsight_api/routes/` |

@@ -1,120 +1,69 @@
 #!/usr/bin/env python3
-"""CarbonSight checkpoint shim — uploaded to remote instance, zero external deps.
+"""Run a ``run`` block under bash and pass stop signals to every process it started.
 
-Wraps a training command with SIGTERM handling and framework-aware checkpoint
-injection. Reads configuration from environment variables set by CarbonSight.
+Uploaded to the remote machine, so it uses only the standard library and Python 3.8 syntax.
 """
 
-import glob
 import os
-import re
 import signal
 import subprocess
 import sys
+import time
 
-CKPT_DIR = os.environ.get("CARBONSIGHT_CKPT_DIR", "/ckpt")
-FRAMEWORK = os.environ.get("CARBONSIGHT_FRAMEWORK", "unknown")
-SAVE_STEPS = os.environ.get("CARBONSIGHT_SAVE_STEPS", "500")
-RESUME = os.environ.get("CARBONSIGHT_RESUME", "1") == "1"
-
-
-def _log(msg):
-    # type: (str) -> None
-    print("[carbonsight] " + msg, file=sys.stderr, flush=True)
+# The longest a signalled block may take to save. A reclaimed Spot machine can allow much less.
+GRACE_SECONDS = 110
+POLL_SECONDS = 0.1
 
 
-def find_latest_checkpoint(ckpt_dir):
-    # type: (str) -> str | None
-    """Find the most recent checkpoint in *ckpt_dir* by naming convention."""
-    # HuggingFace: checkpoint-NNNN directories
-    hf_dirs = sorted(
-        glob.glob(os.path.join(ckpt_dir, "checkpoint-*")),
-        key=lambda p: _extract_step_number(p),
-    )
-    if hf_dirs:
-        return hf_dirs[-1]
-
-    # Lightning: *.ckpt files
-    ckpt_files = sorted(
-        glob.glob(os.path.join(ckpt_dir, "**", "*.ckpt"), recursive=True),
-        key=os.path.getmtime,
-    )
-    if ckpt_files:
-        return ckpt_files[-1]
-
-    # Raw PyTorch: *.pt files
-    pt_files = sorted(
-        glob.glob(os.path.join(ckpt_dir, "**", "*.pt"), recursive=True),
-        key=os.path.getmtime,
-    )
-    if pt_files:
-        return pt_files[-1]
-
-    return None
-
-
-def _extract_step_number(path):
-    # type: (str) -> int
-    m = re.search(r"(\d+)$", os.path.basename(path))
-    return int(m.group(1)) if m else 0
-
-
-def inject_initial_args(cmd, framework):
-    # type: (list, str) -> list
-    """Append framework-specific checkpoint args for a fresh run."""
-    if framework == "huggingface":
-        return cmd + [
-            "--output_dir", CKPT_DIR,
-            "--save_strategy", "steps",
-            "--save_steps", SAVE_STEPS,
-        ]
-    if framework == "lightning":
-        return cmd + ["--trainer.default_root_dir", CKPT_DIR]
-    return cmd
-
-
-def inject_resume_args(cmd, framework, ckpt_path):
-    # type: (list, str, str) -> list
-    """Append framework-specific resume args on top of initial args."""
-    cmd = inject_initial_args(cmd, framework)
-    if framework == "huggingface":
-        return cmd + ["--resume_from_checkpoint", ckpt_path]
-    if framework == "lightning":
-        return cmd + ["--ckpt_path", ckpt_path]
-    return cmd
+def _signal_group(pgid, signum):
+    # type: (int, int) -> bool
+    """Signal the process group. Return False once it has no processes left."""
+    try:
+        os.killpg(pgid, signum)
+    except (ProcessLookupError, PermissionError):  # macOS reports the latter for a dying group
+        return False
+    return True
 
 
 def main():
-    # type: () -> None
-    cmd = sys.argv[1:]
-    if not cmd:
-        _log("Usage: checkpoint_shim.py <command> [args...]")
-        sys.exit(1)
+    # type: () -> int
+    if len(sys.argv) != 2:
+        print("Usage: checkpoint_shim.py <run block>", file=sys.stderr)
+        return 2
+    os.makedirs(os.environ["CARBONSIGHT_CKPT_DIR"], exist_ok=True)
 
-    latest = find_latest_checkpoint(CKPT_DIR) if RESUME else None
-    if latest:
-        _log("Resuming from checkpoint: " + latest)
-        cmd = inject_resume_args(cmd, FRAMEWORK, latest)
-    else:
-        _log("No checkpoint found, starting fresh.")
-        cmd = inject_initial_args(cmd, FRAMEWORK)
+    proc = None
+    received = []
 
-    _log("Running: " + " ".join(cmd))
-    proc = subprocess.Popen(cmd)
+    def forward(signum, frame):
+        received.append(signum)
+        if proc is not None:
+            _signal_group(proc.pid, signum)
 
-    def _sigterm_handler(signum, frame):
-        _log("SIGTERM received (spot preemption). Sending SIGINT for graceful save...")
-        proc.send_signal(signal.SIGINT)
-        try:
-            proc.wait(timeout=110)
-        except subprocess.TimeoutExpired:
-            _log("Timeout waiting for graceful exit. Terminating.")
-            proc.terminate()
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    proc = subprocess.Popen(["bash", "-c", sys.argv[1]], start_new_session=True)
+    if received:  # the signal arrived before there was a group to forward it to
+        _signal_group(proc.pid, received[0])
 
-    signal.signal(signal.SIGTERM, _sigterm_handler)
+    deadline = None
+    # poll() reaps bash; an unreaped bash would keep its group alive.
+    # After a signal, bash can exit while the training process is still saving.
+    while proc.poll() is None or (received and _signal_group(proc.pid, 0)):
+        if received:
+            if deadline is None:
+                deadline = time.monotonic() + GRACE_SECONDS
+            elif time.monotonic() >= deadline:
+                _signal_group(proc.pid, signal.SIGKILL)
+                break
+        time.sleep(POLL_SECONDS)
+    code = proc.wait()
 
-    sys.exit(proc.wait())
+    if received:
+        # Never 0: SkyPilot treats a managed job that exits 0 as finished and does not relaunch it.
+        return 128 + received[0]
+    return 128 - code if code < 0 else code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

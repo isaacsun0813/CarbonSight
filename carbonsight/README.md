@@ -131,6 +131,7 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--finish-by`, `--carbon-budget`, `--carbon-price` override YAML only when set; else use `carbonsight.*` in the file |
 | | `--probe` opts in to billable Spot capacity probes before a Spot-enabled deadline launch with `run` or `train --launch` |
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
+| | `--checkpoint` mounts checkpoint storage and passes stop signals to your script (off by default) |
 | `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
 | `carbonsight --version` | Print the installed version |
@@ -141,7 +142,46 @@ Costs are the public list price of the instance your job runs on, without privat
 
 `advise --json` prints `{"regions": [...], "excluded": [...], "forecast_window": {...}}`. Regions are greenest first; each excluded entry has `region`, `rule` (`preflight`, `missing_data` or `cost_ceiling`) and `reason`. `advise` and `run` exit `1` when the WattTime login is rejected, when no region has carbon data, or when nothing is left to rank. A region pinned in the YAML can still launch without a forecast (carbon `unknown`) if there is no deadline or carbon budget.
 
-For an ordinary Spot job with flexible placement, CarbonSight gives SkyPilot up to five affordable AWS regions in estimated emissions order. An explicit AWS region limits placement to that region. CarbonSight rejects zone pins and user-supplied `ordered` or `any_of` alternatives before launching. For an explicit EC2 instance type, fresh placement scores can break emissions ties. A multi-region launch reports the planned estimate and omits the post-run estimate when the actual region is unknown. Deadline runs monitor attempts individually so the scheduler can reconsider the remaining time after a capacity rejection.
+For an ordinary Spot job with flexible placement, CarbonSight gives SkyPilot up to five affordable AWS regions in estimated emissions order. An explicit AWS region limits placement to that region. CarbonSight rejects zone pins and user-supplied `ordered` or `any_of` alternatives before launching. For an explicit EC2 instance type, fresh placement scores can break emissions ties. A Spot run without a deadline is a SkyPilot managed job; its post-run estimate is omitted when SkyPilot does not report the region. Deadline runs monitor attempts individually so the scheduler can reconsider the remaining time after a capacity rejection.
+
+## Spot interruptions and checkpoints
+
+A Spot run without a deadline is a SkyPilot managed job, so it restarts after AWS reclaims the machine. It starts from the beginning unless you pass `--checkpoint` and your script saves and loads its own checkpoints. A real preemption has not been tested yet.
+
+With `--checkpoint`, your `run` block runs unchanged under `bash`, with two environment variables:
+
+| Variable | Value |
+|----------|-------|
+| `CARBONSIGHT_CKPT_DIR` | A directory in mounted storage, kept across restarts |
+| `CARBONSIGHT_SAVE_STEPS` | `--checkpoint-interval` (default 500) |
+
+CarbonSight adds no flags to your command. With Hugging Face:
+
+```python
+ckpt_dir = os.environ["CARBONSIGHT_CKPT_DIR"]
+args = TrainingArguments(output_dir=ckpt_dir, save_strategy="steps", save_steps=int(os.environ["CARBONSIGHT_SAVE_STEPS"]))
+trainer = Trainer(model=model, args=args, train_dataset=data)
+trainer.train(resume_from_checkpoint=get_last_checkpoint(ckpt_dir))  # from transformers.trainer_utils
+```
+
+With Lightning:
+
+```python
+ckpt_dir = os.environ["CARBONSIGHT_CKPT_DIR"]
+save = ModelCheckpoint(dirpath=ckpt_dir, save_last=True, enable_version_counter=False,
+                       every_n_train_steps=int(os.environ["CARBONSIGHT_SAVE_STEPS"]))
+last = os.path.join(ckpt_dir, "last.ckpt")
+Trainer(callbacks=[save]).fit(model, ckpt_path=last if os.path.exists(last) else None)
+```
+
+Both save every `--checkpoint-interval` steps and resume from the last save. These periodic saves are your real protection. Saving on interruption is best effort: neither CarbonSight nor SkyPilot reads AWS's Spot interruption notice, so SIGTERM may arrive only as the machine shuts down, or not in time to save. To try anyway, trap SIGTERM, as [`train_stub.py`](../examples/skypilot/train_stub.py) does. The signal goes to every process in the block, so PyTorch `DataLoader` workers stop with an error unless they ignore it:
+
+```python
+def ignore_stop(worker_id):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+DataLoader(data, num_workers=4, worker_init_fn=ignore_stop)
+```
 
 ## API (optional)
 

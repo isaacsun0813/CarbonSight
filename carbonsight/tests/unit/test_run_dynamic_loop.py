@@ -993,5 +993,4 @@ def test_status_query_timeout_leaves_job_unknown():
 
     runner = SkyRunner(lambda *_: "", cwd=None, run_id="owned", run_fn=run)
     assert runner.poll(handle).status is SkyStatus.UNKNOWN
-    assert runner.aws_region(handle) is None
     assert handle.cluster_name == "cs-owned"
