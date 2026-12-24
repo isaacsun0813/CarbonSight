@@ -7,6 +7,8 @@
 - `advise --json` and `POST /v1/recommendations` return an object (`regions`, `excluded`, `forecast_window`, `price_source`) instead of a list. Unknown cost or carbon is `null`, not `0`.
 - `--checkpoint` is off by default and needs your own S3 bucket (`--checkpoint-bucket` or `CARBONSIGHT_CHECKPOINT_BUCKET`). CarbonSight no longer creates buckets or adds flags to your command.
 - A duration without a unit is rejected.
+- The HTTP API is experimental. `/v1/runs` and `/v1/mappings/revalidate` are removed (use `carbonsight mappings validate`), and unknown or out-of-range request fields get `422`.
+- Docker Compose no longer starts Postgres, and publishes the API on `127.0.0.1` only.
 - A GPU count that AWS does not sell, such as `A100:1`, is rejected.
 - `train` defaults to `T4:1` and leaves CPUs and memory to the instance.
 - `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
@@ -20,6 +22,7 @@
 - Live AWS on-demand and Spot prices when AWS credentials exist, with a dated copy of AWS's public price list otherwise. Every output names the source.
 - Durations can be combined, such as `1h30m`.
 - `mappings validate --strict`.
+- `GET /v1/ready` on the API.
 
 ### Changed
 

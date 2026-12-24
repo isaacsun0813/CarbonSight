@@ -207,16 +207,21 @@ def ignore_stop(worker_id):
 DataLoader(data, num_workers=4, worker_init_fn=ignore_stop)
 ```
 
-## API (optional)
+## API (optional, experimental)
+
+The API may change, has no login and must not be exposed to the internet.
 
 ```bash
 pip install -e ".[api]"
 uvicorn carbonsight_api.main:app --reload
 ```
 
-- `GET /health`
-- `POST /v1/recommendations` — same inputs as a `JobSpec` (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
-- `POST /v1/mappings/revalidate` — drift check against bundled registry (needs WattTime creds)
+- `GET /health` — the process is up
+- `GET /v1/ready` — `503` when the WattTime login is missing; it does not check that the login works
+- `GET /v1/regions` — regions and their mapping confidence
+- `POST /v1/recommendations` — GPU, size, duration and cost premium (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
+
+Unknown fields and out-of-range values get `422`. Errors are `{"detail": "<one line>"}`.
 
 Validate mappings (CI-friendly without creds):
 

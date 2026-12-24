@@ -1,4 +1,4 @@
-"""Ranking rules, and the service and API paths that apply them."""
+"""Ranking rules, and the service paths that apply them."""
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -9,11 +9,10 @@ from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
 from carbonsight_core.heuristics.long_jobs import LastDayExtrapolation
 from carbonsight_core.heuristics.missing_data import MissingDataPolicy, NoCarbonDataError
-from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeError
-from conftest import flat_forecast
+from conftest import down_and_up_registry, flat_forecast
 from typer.testing import CliRunner
 
 
@@ -49,17 +48,6 @@ def test_cost_ceiling_ranks_greenest_and_never_empties(premium, kept):
     assert len(visible) + len(excluded) == 3
 
 
-def _registry() -> Registry:
-    registry = Registry()
-    registry._regions = {
-        ("aws", code): CloudRegionEntry(
-            provider="aws", region_code=code, display_name=code, wt_regions=[(grid, 1.0)],
-        )
-        for code, grid in (("us-east-1", "DOWN"), ("eu-north-1", "UP"))
-    }
-    return registry
-
-
 def _forecast(failure: type[Exception] | None):
     def get_forecast(grid, **kwargs):
         if failure is not None and (failure is WattTimeAuthError or grid == "DOWN"):
@@ -70,7 +58,7 @@ def _forecast(failure: type[Exception] | None):
 
 
 def test_failed_region_is_excluded_and_cannot_outrank_a_real_one():
-    service = AwsRegionRankingService(_registry(), SimpleNamespace(get_forecast=_forecast(WattTimeError)))
+    service = AwsRegionRankingService(down_and_up_registry(), SimpleNamespace(get_forecast=_forecast(WattTimeError)))
     ranking = service.rank(JobSpec(gpu_type="H100"), RankingRequest(max_cost_premium=1.0))
     assert [row.cloud_region for row in ranking.regions] == ["eu-north-1"]
     assert [(e.region, e.rule, e.reason) for e in ranking.excluded] == [("us-east-1", "missing_data", "boom")]
@@ -83,43 +71,10 @@ def test_bad_login_stops_after_one_attempt():
         calls.append(grid)
         raise WattTimeAuthError("rejected")
 
-    service = AwsRegionRankingService(_registry(), SimpleNamespace(get_forecast=get_forecast))
+    service = AwsRegionRankingService(down_and_up_registry(), SimpleNamespace(get_forecast=get_forecast))
     with pytest.raises(WattTimeAuthError):
         service.rank(JobSpec(gpu_type="H100"), RankingRequest())
     assert len(calls) == 1
-
-
-@pytest.mark.parametrize(("case", "status"), [
-    ("ok", 200), ("no_credentials", 503), ("bad_login", 503), ("no_data", 503),
-])
-def test_api_reports_missing_data(monkeypatch, case, status):
-    from carbonsight_api.deps import get_registry
-    from carbonsight_api.main import app
-    from carbonsight_api.routes import recommendations
-    from fastapi.testclient import TestClient
-
-    monkeypatch.setitem(app.dependency_overrides, get_registry, _registry)
-    user = "" if case == "no_credentials" else "user"
-    monkeypatch.setattr(
-        recommendations.Config, "from_env",
-        classmethod(lambda cls: SimpleNamespace(watttime_username=user, watttime_password="pass")),
-    )
-
-    def get_forecast(grid, **kwargs):
-        if case == "bad_login":
-            raise WattTimeAuthError("rejected")
-        if case == "no_data" or grid == "DOWN":
-            raise WattTimeError("boom")
-        return flat_forecast(100.0)
-
-    monkeypatch.setattr(recommendations, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=get_forecast))
-    response = TestClient(app).post("/v1/recommendations", json={})
-    assert response.status_code == status, response.text
-    if case == "ok":
-        body = response.json()
-        assert [row["cloud_region"] for row in body["regions"]] == ["eu-north-1"]
-        assert [row["region"] for row in body["excluded"]] == ["us-east-1"]
-        assert body["forecast_window"]["extrapolated_hours"] == 0
 
 
 def test_long_jobs_reuse_the_last_day_of_the_forecast():

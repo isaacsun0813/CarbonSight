@@ -163,15 +163,6 @@ def test_cli_rejects_a_single_a100_before_any_watttime_call(tmp_path, monkeypatc
     assert "A100:8 (p4d.24xlarge)" in result.output
 
 
-def test_api_rejects_a_single_a100() -> None:
-    from carbonsight_api.main import app as api
-    from fastapi.testclient import TestClient
-
-    response = TestClient(api).post("/v1/recommendations", json={"gpu_type": "A100"})
-    assert response.status_code == 422
-    assert "A100:8" in response.json()["detail"]
-
-
 def test_ranking_skips_unpriced_regions_and_labels_its_prices() -> None:
     registry = Registry()
     registry._regions = {

@@ -119,9 +119,9 @@ Relevant code:
 - Core: `carbonsight/packages/core/carbonsight_core/mapping/refresh.py`
 - CLI: `carbonsight/apps/cli/carbonsight_cli/commands/mappings.py`
 
-## Optional API (FastAPI)
+## Optional API (FastAPI, experimental)
 
-The API mirrors the CLI “advise” flow and exposes minimal endpoints.
+The API mirrors the CLI “advise” flow. It may change, has no login and must not be exposed to the internet.
 
 - **Start**:
   - `uvicorn carbonsight_api.main:app --reload`
@@ -129,8 +129,8 @@ The API mirrors the CLI “advise” flow and exposes minimal endpoints.
   - `GET /health`
   - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for missing or rejected WattTime credentials, or no carbon data)
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
-  - `POST /v1/mappings/revalidate`: runs mapping drift validation (same core as CLI `mappings validate`); returns JSON with `status` (`ok` / `drift`); `503` without WattTime creds
-  - `POST /v1/runs` / `GET /v1/runs/{run_id}`: in-memory “runs store” (no Postgres wired yet)
+  - `GET /v1/ready`: `503` when WattTime credentials are missing; makes no WattTime call
+  - Errors are `{"detail": "<one line>"}`; unknown fields and out-of-range values get `422`
 
 Relevant code:
 
@@ -147,9 +147,7 @@ Shows signed savings across comparable completed runs, with separate carbon and 
 
 ## What it does *not* do yet (important limitations)
 
-- **No persistent DB for API**: API runs are stored in memory only (`_runs_store`), not Postgres. CLI runs and spot observation history are persisted in local SQLite.
 - **Spot lifetimes are not AWS-published data**: the planner's prior is an assumed placeholder until local observations exist, and those are sparse (a few launches, optional probes). The survival estimate is crude; do not read it as real interruption rates.
-- **No mapping auto-refresh via API**: `POST /v1/mappings/revalidate` validates drift only; use CLI `mappings refresh --write` to update the registry JSON.
 - **Not compliance-grade accounting**: this is an operational estimate from marginal emissions + a simplified power model.
 - **Scheduling is advisory**: `--max-delay` recommends a start time but does not wait before launch. The dynamic loop (`finish_by`) re-decides only when idle (before launch or after a preemption); it does not migrate a healthy running job, uses forecasts fetched once at start, and tracks progress as elapsed run time rather than training steps.
 

@@ -1,7 +1,6 @@
 """POST /v1/recommendations -> ranked list (same rules as CLI advise)."""
 
 from carbonsight_core.cloud.aws.gpu_catalog import require_aws_shape
-from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
@@ -10,27 +9,29 @@ from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from carbonsight_api.deps import get_registry
+from carbonsight_api.deps import get_registry, require_watttime_config
 
 router = APIRouter()
 
 
 class RecommendationRequest(BaseModel):
-    gpu_type: str = "T4"
-    gpu_count: int = 1
-    duration_hours: float = Field(1.0, gt=0, allow_inf_nan=False)
-    gpu_power_limit_w: float | None = Field(None, gt=0, allow_inf_nan=False)
-    cpu_count: int | None = None
-    mem_gib: float | None = None
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    # Error messages repeat this value, so it must not be able to break their one line.
+    gpu_type: str = Field("T4", max_length=40, pattern=r"^[\w .-]+$")
+    gpu_count: int = Field(1, gt=0, le=64)
+    duration_hours: float = Field(1.0, gt=0, le=720)
+    gpu_power_limit_w: float | None = Field(None, gt=0, le=2000)
+    cpu_count: int | None = Field(None, ge=1, le=1024)
+    mem_gib: float | None = Field(None, gt=0, le=32768)
     gpu_utilization: float | None = Field(
-        default=None,
+        None, ge=0, le=1,
         description="Optional GPU utilization in [0, 1] to fix the power model (same as CLI --gpu-util).",
     )
     max_cost_premium: float = Field(
-        0.20,
-        ge=0,
+        0.20, ge=0, le=10,
         description="Max fractional cost above cheapest region (0.2 = 20%%); same as CLI --max-cost-premium.",
     )
 
@@ -54,14 +55,12 @@ def post_recommendations(
         gpu_power_limit_w(job)
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from err
-    config = Config.from_env()
-    if not config.watttime_username or not config.watttime_password:
-        raise HTTPException(status_code=503, detail="Set WATTTIME_USERNAME and WATTTIME_PASSWORD.")
-
-    watt_time = WattTimeClient(config)
+    watt_time = WattTimeClient(require_watttime_config())
     ranking = AwsRegionRankingService(reg, watt_time)
     try:
         result = ranking.rank(job, RankingRequest(max_cost_premium=req.max_cost_premium))
     except (WattTimeAuthError, NoCarbonDataError) as err:
         raise HTTPException(status_code=503, detail=str(err)) from err
+    if not result.regions:
+        raise HTTPException(status_code=503, detail="No region can be ranked for this job.")
     return result.model_dump(mode="json")

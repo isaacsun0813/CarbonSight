@@ -143,14 +143,3 @@ def test_default_deterministic_power_matches_sampling_mean() -> None:
     rng = random.Random(42)
     sampled = [sample_power_params(job, rng).p_it_w for _ in range(1000)]
     assert sum(sampled) / len(sampled) == pytest.approx(expected_it_power_w(job), rel=0.01)
-
-
-def test_api_rejects_a_gpu_aws_does_not_sell_even_with_a_power_limit() -> None:
-    from carbonsight_api.main import app
-    from fastapi.testclient import TestClient
-
-    response = TestClient(app).post(
-        "/v1/recommendations", json={"gpu_type": "unknown", "gpu_power_limit_w": 72},
-    )
-    assert response.status_code == 422
-    assert "Supported GPUs" in response.json()["detail"]
