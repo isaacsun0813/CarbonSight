@@ -1097,9 +1097,8 @@ def _maybe_echo_carbon_schedule(
     watt_time: WattTimeClient,
     job: JobSpec,
     region: str,
-    max_delay: str,
+    max_delay_hours: float,
 ) -> None:
-    max_delay_hours = parse_duration_hours(max_delay)
     if max_delay_hours <= 0:
         return
     if max_delay_hours + job.duration_hours > MAX_FORECAST_HOURS:
@@ -1196,6 +1195,7 @@ class _LaunchContext:
     effective_finish_by: datetime | None
     effective_carbon_budget: float | None
     effective_carbon_price: float
+    max_delay_hours: float
     estimates: list[EstimateResult] = field(default_factory=list)
     dynamic_plan: DynamicPlanResult | None = None
     cloud: str = "aws"
@@ -1270,11 +1270,16 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     job = load_job_spec(
         yaml_path, gpu_util=options.gpu_util, nvidia_smi=options.nvidia_smi, task=task,
     )
+    try:
+        max_delay_hours = parse_duration_hours(options.max_delay)
+    except ValueError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from err
     carbonsight_block = carbonsight_block_from_task(task)
     effective_finish_by = resolve_finish_by(
         options.finish_by, yaml_path, carbonsight_block=carbonsight_block,
     )
-    if not job.has_duration_estimate and (effective_finish_by is not None or parse_duration_hours(options.max_delay) > 0):
+    if not job.has_duration_estimate and (effective_finish_by is not None or max_delay_hours > 0):
         typer.echo("Error: deadline or delayed-start planning requires an explicit estimated duration.", err=True)
         raise typer.Exit(1)
     reg = load_registry(resolve_registry_file(options.registry_path))
@@ -1321,6 +1326,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         effective_finish_by=effective_finish_by,
         effective_carbon_budget=effective_carbon_budget,
         effective_carbon_price=effective_carbon_price,
+        max_delay_hours=max_delay_hours,
         use_spot=options.use_spot,
         managed=options.managed,
         spot_instance_type=job.instance_type or (gpu_spec.instance_type if gpu_spec else ""),
@@ -1423,7 +1429,7 @@ def _select_region(ctx: _LaunchContext) -> None:
         ctx.best = best
         if not unavailable:
             _maybe_echo_carbon_schedule(
-                ctx.registry, ctx.watt_time, ctx.job, region, options.max_delay
+                ctx.registry, ctx.watt_time, ctx.job, region, ctx.max_delay_hours
             )
 
 
@@ -1816,7 +1822,7 @@ def run_cmd(
     max_delay: str = typer.Option(
         "0h",
         "--max-delay",
-        help="Max hours to delay start for greener carbon (e.g. 6h). 0h = run immediately.",
+        help="Longest start delay for greener carbon (d, h, m, s; e.g. 6h). 0h = run immediately.",
     ),
     db_path: Path | None = typer.Option(
         None, "--db", help="SQLite DB path for run tracking (default: ~/.carbonsight/runs.db).",

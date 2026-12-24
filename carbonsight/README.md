@@ -56,6 +56,9 @@ explicit positive runtime estimate. Actual job success comes from SkyPilot statu
 even when the job runs longer than estimated. Deadline outcomes remain best effort;
 the monitor exits at the deadline and leaves an unfinished cluster running with a warning.
 
+Durations, including `--max-delay`, combine `d`, `h`, `m` and `s` in that order, such as
+`1h30m`, `1d` or `45s`. A number without a unit is rejected.
+
 CarbonSight reads `duration` and `carbonsight.*` for estimates/planning, then **strips** those keys before SkyPilot launch. GPU power: pass `--gpu-util 0.75` or `--nvidia-smi` on the CLI (not stored in YAML).
 
 GPU power limits come from the source-linked

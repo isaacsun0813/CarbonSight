@@ -81,7 +81,7 @@ def train_cmd(
         None,
         "--duration",
         "-d",
-        help="Optional estimated runtime (e.g. 1h, 30m); omit for a one-hour comparison.",
+        help="Optional estimated runtime in d, h, m, s (e.g. 1h30m); omit for a one-hour comparison.",
     ),
     cpus: int = typer.Option(8, "--cpus", help="CPU count in resources."),
     memory: int = typer.Option(32, "--memory", "-m", help="Memory (GiB) in resources."),
@@ -117,7 +117,7 @@ def train_cmd(
     max_delay: str = typer.Option(
         "0h",
         "--max-delay",
-        help="Max hours to delay start for greener carbon (e.g. 6h). 0h = run immediately.",
+        help="Longest start delay for greener carbon (d, h, m, s; e.g. 6h). 0h = run immediately.",
     ),
     db_path: Path | None = typer.Option(
         None, "--db", help="SQLite DB path for run tracking (default: ~/.carbonsight/runs.db).",

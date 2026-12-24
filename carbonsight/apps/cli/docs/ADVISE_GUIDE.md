@@ -47,7 +47,7 @@ Table or JSON
   Two formats: `"A100:1"` (type:count) and `"1x A100"` (count type). The code handles both; defaults (1 GPU, A100) when missing or unparseable. **Best practice**: document supported formats in a docstring; have safe defaults so bad input doesn't crash.
 
 - **Duration parsing**  
-  `duration` is read once in the refactor to avoid repeated `data.get("duration", ...)`. **Best practice**: read a value once into a variable instead of repeating the same get/expression; handle "1h" vs "30m" (hours vs minutes) in one place.
+  `duration` is read once in the refactor to avoid repeated `data.get("duration", ...)`. **Best practice**: read a value once into a variable instead of repeating the same get/expression; reject a duration that cannot be parsed.
 
 - **Return `JobSpec(...)`**  
   Pydantic model: validates types and constraints. **Best practice**: use a single canonical type (JobSpec) so the rest of the app doesn't depend on raw dicts.
@@ -86,7 +86,7 @@ Table or JSON
 
 | Area | Change | Why |
 |------|--------|-----|
-| Duration | Read `data.get("duration")` once into `duration_raw` | Fewer dict lookups and string operations. |
+| Duration | `parse_duration_hours` accepts `d`, `h`, `m`, `s` parts such as `1h30m` | Anything else is rejected instead of being read as another length. |
 | Registry fallback | `next((c for c in candidates if c.exists()), None)` | One expression, no loop variable, stops at first hit. |
 | Confidence | **`mapping_confidence`** from `registry` module | Single source of truth; shared with API. |
 | Accelerators | Optional: extract `_parse_accelerators(acc)` | Clearer and testable in isolation; same speed. |
@@ -98,7 +98,7 @@ Table or JSON
 ## 5. Best Practices Summary
 
 1. **Types**: Use `Path`, type hints, and Pydantic so the compiler and runtime help you.
-2. **Defensive defaults**: `or {}`, `or ""`, default GPU/duration so bad/missing input doesn’t crash.
+2. **Defensive defaults**: `or {}`, `or ""`, and a default GPU and duration when they are missing. An invalid duration is an error.
 3. **Fail fast**: Validate paths and credentials up front; exit with clear messages.
 4. **DRY**: Reuse the confidence formula; parse duration once.
 5. **Single responsibility**: `_job_spec_from_yaml` only parses; `advise()` orchestrates and I/O.

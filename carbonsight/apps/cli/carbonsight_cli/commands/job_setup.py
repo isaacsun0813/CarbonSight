@@ -56,15 +56,18 @@ def parse_sky_accelerators(acc: Any) -> tuple[str, int | float]:
     return gpu_type.strip(), int(quantity) if quantity == quantity.to_integral_value() else float(quantity)
 
 
+_DURATION_PATTERN = re.compile(
+    "".join(rf"(?:\s*(\d*\.?\d+)\s*{unit})?" for unit in "dhms"), re.IGNORECASE,
+)
+_HOURS_PER_UNIT = (24.0, 1.0, 1 / 60, 1 / 3600)
+
+
 def parse_duration_hours(raw: Any) -> float:
-    """YAML duration '1h' / '30m' → hours. Default 1.0."""
-    if raw is None:
-        return 1.0
-    s = str(raw).strip().lower()
-    num = float(s.replace("h", "").replace("m", "").strip())
-    if "m" in s:
-        num /= 60.0
-    return num
+    """'1h30m', '1d', '45s' → hours."""
+    match = _DURATION_PATTERN.fullmatch(str(raw).strip())
+    if match is None or not any(match.groups()):
+        raise ValueError(f"Invalid duration '{raw}': use d, h, m and s, for example 1h30m.")
+    return sum(float(part) * hours for part, hours in zip(match.groups(), _HOURS_PER_UNIT) if part)
 
 
 def parse_finish_by(raw: Any) -> datetime:
@@ -203,10 +206,13 @@ def job_spec_from_sky_yaml(path: Path, *, task: dict | None = None) -> JobSpec:
             value = value[:-1]
         shapes[key] = value
     duration = data.get("duration")
+    duration_hours = None if duration is None else parse_duration_hours(duration)
+    if duration_hours == 0:
+        raise ValueError(f"Invalid duration '{duration}': a job's duration must be greater than zero.")
     return JobSpec(
         gpu_type=gpu_type,
         gpu_count=gpu_count,
-        **({"duration_hours": parse_duration_hours(duration)} if duration is not None else {}),
+        **({"duration_hours": duration_hours} if duration_hours is not None else {}),
         gpu_power_limit_w=carbonsight_block_from_task(data).get("gpu_power_limit_w"),
         cpu_count=shapes["cpus"],
         mem_gib=shapes["memory"],
