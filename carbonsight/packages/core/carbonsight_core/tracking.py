@@ -63,6 +63,7 @@ class RunRecord:
     observed_work_baseline_cost_usd: float | None = None
     legacy_status: str | None = None
     job_spec_json: str | None = None
+    checkpoint_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +201,7 @@ _COLUMNS = {
     "observed_work_baseline_cost_usd": "REAL",
     "legacy_status": "TEXT",
     "job_spec_json": "TEXT",
+    "checkpoint_uri": "TEXT",
 }
 _CREATE_TABLE = "CREATE TABLE runs (" + ", ".join(f"{name} {sql}" for name, sql in _COLUMNS.items()) + ")"
 _DATE_FIELDS = ("created_utc", "baseline_forecast_end_utc")
@@ -263,7 +265,9 @@ class RunLedger:
         with self._conn:
             self._conn.execute(f"INSERT INTO runs ({names}) VALUES ({placeholders})", tuple(values.values()))
 
-    def start(self, run_id: str, job: JobSpec, baseline: ImmediateBaseline) -> None:
+    def start(
+        self, run_id: str, job: JobSpec, baseline: ImmediateBaseline, *, checkpoint_uri: str | None = None,
+    ) -> None:
         duration = job.duration_hours if job.has_duration_estimate else None
         self.record(RunRecord(
             run_id=run_id, created_utc=baseline.decision_utc, status="planning",
@@ -279,6 +283,7 @@ class RunLedger:
             baseline_cost_available=baseline.cost_usd is not None,
             baseline_duration_basis=DECLARED_USEFUL_HOURS if duration is not None else None,
             baseline_detail=baseline.detail, job_spec_json=job.model_dump_json(exclude_unset=True),
+            checkpoint_uri=checkpoint_uri,
         ))
 
     def plan(

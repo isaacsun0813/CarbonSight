@@ -130,12 +130,17 @@ def train_cmd(
     checkpoint_bucket: str | None = typer.Option(
         None,
         "--checkpoint-bucket",
-        help="S3 bucket URI for checkpoint storage (default: auto-managed SkyPilot Storage).",
+        help="Your own S3 bucket for checkpoints (default: CARBONSIGHT_CHECKPOINT_BUCKET).",
     ),
-    checkpoint_interval: int = typer.Option(
-        500,
+    checkpoint_interval: int | None = typer.Option(
+        None,
         "--checkpoint-interval",
-        help="Sets CARBONSIGHT_SAVE_STEPS for your script.",
+        help="Sets CARBONSIGHT_SAVE_STEPS for your script (default: 500).",
+    ),
+    resume: str | None = typer.Option(
+        None,
+        "--resume",
+        help="With --checkpoint: continue from the checkpoints of an earlier run ID.",
     ),
     live_pricing: bool = typer.Option(
         False,
@@ -177,6 +182,10 @@ def train_cmd(
         typer.echo(f"Error: not a file: {script}", err=True)
         raise typer.Exit(1)
 
+    if not launch and any(flag is not None for flag in (resume, checkpoint_bucket, checkpoint_interval)):
+        typer.echo("Error: --resume, --checkpoint-bucket and --checkpoint-interval need --launch.", err=True)
+        raise typer.Exit(1)
+
     data = build_train_yaml_dict(
         script,
         name=name,
@@ -207,6 +216,7 @@ def train_cmd(
                     checkpoint=checkpoint,
                     checkpoint_bucket=checkpoint_bucket,
                     checkpoint_interval=checkpoint_interval,
+                    resume=resume,
                     live_pricing=live_pricing,
                     static_pricing=static_pricing,
                     finish_by=parse_finish_by(finish_by) if finish_by else None,

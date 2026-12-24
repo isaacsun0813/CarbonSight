@@ -1,6 +1,8 @@
 """Exercise the launch workflow with fake providers and a temporary run ledger."""
 
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -34,6 +36,7 @@ class FakeConfig:
     watttime_username: str = "user"
     watttime_password: str = "pass"
     live_aws_pricing: bool = False
+    checkpoint_bucket: str | None = "my-ckpts"
 
 
 def _runs(yaml_path: Path):
@@ -112,8 +115,7 @@ def harness(tmp_path: Path, monkeypatch):
     def collect(self, job, **kwargs):
         rows = _runs(yaml_path)
         if rows:
-            [run] = rows
-            assert run.status == "planning"
+            [run] = [row for row in rows if row.status == "planning"]
             assert run.baseline_policy == IMMEDIATE_BASELINE_POLICY
             assert run.cloud_region is None
             calls["decision"] = run
@@ -162,8 +164,10 @@ def _run(yaml_path: Path, **overrides):
 ])
 def test_preview_prints_yaml_without_launch_or_run(harness, capsys, option, message) -> None:
     yaml_path, calls = harness
-    _run(yaml_path, **{option: True})
-    assert message in capsys.readouterr().out
+    _run(yaml_path, checkpoint=True, **{option: True})
+    output = capsys.readouterr()
+    assert message in output.out
+    assert "Continue later" not in output.err
     assert calls["launches"] == []
     assert not _runs(yaml_path)
 
@@ -996,3 +1000,148 @@ def test_validate_sky_uses_a_plain_launch_dryrun(harness):
         _run(yaml_path, validate_sky=True)
     [(_, kwargs)] = calls["launches"]
     assert kwargs["managed"] is False and kwargs["dryrun"] is True
+
+
+def _ckpt_dir(patched: str) -> str:
+    return yaml.safe_load(patched)["envs"]["CARBONSIGHT_CKPT_DIR"]
+
+
+@pytest.mark.parametrize(("overrides", "bucket"), [({}, "my-ckpts"), ({"checkpoint_bucket": "s3://flag-wins"}, "flag-wins")])
+def test_each_run_gets_its_own_checkpoint_folder(harness, monkeypatch, capsys, overrides, bucket):
+    yaml_path, calls = harness
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+    for _ in range(2):
+        _run(yaml_path, checkpoint=True, **overrides)
+    first, second = (_ckpt_dir(patched) for patched, _ in calls["launches"])
+    ids = {run.run_id for run in _runs(yaml_path)}
+    assert {first, second} == {f"/ckpt/carbonsight/{run_id}" for run_id in ids} and len(ids) == 2
+    assert yaml.safe_load(calls["launches"][0][0])["file_mounts"]["/ckpt"] == {
+        "source": f"s3://{bucket}", "mode": "MOUNT",
+    }
+    assert f"Checkpoints: s3://{bucket}/carbonsight/{first.rsplit('/', 1)[1]}/" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_resume_reuses_the_folder_under_a_new_run_id(harness, monkeypatch, capsys, known):
+    yaml_path, calls = harness
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+    earlier = "gone"
+    if known:
+        _run(yaml_path, checkpoint=True)
+        earlier = _runs(yaml_path)[0].run_id
+    capsys.readouterr()
+
+    _run(yaml_path, checkpoint=True, resume=earlier)
+
+    assert _ckpt_dir(calls["launches"][-1][0]) == f"/ckpt/carbonsight/{earlier}"
+    assert len({run.run_id for run in _runs(yaml_path)} - {earlier}) == 1
+    errors = capsys.readouterr().err
+    assert ("No local record" in errors) is not known
+    assert f"Continue later with --resume {earlier}" in errors
+
+
+def test_a_chain_of_resumes_stays_in_the_first_folder(harness, monkeypatch):
+    yaml_path, calls = harness
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+    _run(yaml_path, checkpoint=True)
+    [first] = [run.run_id for run in _runs(yaml_path)]
+    latest = first
+    for _ in range(2):
+        seen = {run.run_id for run in _runs(yaml_path)}
+        _run(yaml_path, checkpoint=True, resume=latest)
+        [latest] = {run.run_id for run in _runs(yaml_path)} - seen
+
+    assert [_ckpt_dir(patched) for patched, _ in calls["launches"]] == [f"/ckpt/carbonsight/{first}"] * 3
+    assert {run.checkpoint_uri for run in _runs(yaml_path)} == {f"s3://my-ckpts/carbonsight/{first}/"}
+
+
+@pytest.mark.parametrize(("first_run", "resume_bucket", "message"), [
+    ({}, None, "has no recorded checkpoint"),
+    ({"checkpoint": True}, "other-bucket", "in bucket my-ckpts, not other-bucket"),
+])
+def test_resume_refuses_to_start_over(harness, monkeypatch, capsys, first_run, resume_bucket, message):
+    yaml_path, calls = harness
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+    _run(yaml_path, **first_run)
+    [run] = _runs(yaml_path)
+
+    with pytest.raises(typer.Exit):
+        _run(yaml_path, checkpoint=True, resume=run.run_id, checkpoint_bucket=resume_bucket)
+
+    assert message in capsys.readouterr().err
+    assert len(calls["launches"]) == 1
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "running", "unknown"])
+def test_resume_warns_if_the_run_may_be_active(harness, monkeypatch, capsys, status):
+    yaml_path, _ = harness
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+    _run(yaml_path, checkpoint=True)
+    [run] = _runs(yaml_path)
+    with closing(sqlite3.connect(yaml_path.parent / "runs.db")) as db, db:
+        db.execute("UPDATE runs SET status=?", (status,))
+    capsys.readouterr()
+
+    _run(yaml_path, checkpoint=True, resume=run.run_id)
+
+    assert ("may still be active" in capsys.readouterr().err) is (status in {"running", "unknown"})
+
+
+@pytest.mark.parametrize("flag", ["--resume", "--checkpoint-bucket", "--checkpoint-interval"])
+def test_train_without_launch_rejects_checkpoint_flags(tmp_path, flag):
+    script = tmp_path / "train.py"
+    script.write_text("print('train')\n")
+    result = CliRunner().invoke(app, ["train", str(script), flag, "5"])
+    assert result.exit_code == 1
+    assert "need --launch" in result.output
+
+
+def test_every_launch_of_a_deadline_run_shares_the_folder(harness, monkeypatch):
+    yaml_path, _ = harness
+    finish_by = datetime(2099, 1, 1, tzinfo=UTC)
+    constraints = run_mod.PlanConstraints(deadline_utc=finish_by, now_utc=datetime(2026, 1, 1, tzinfo=UTC))
+    monkeypatch.setattr(
+        run_mod, "_build_dynamic_plan_inputs",
+        lambda *a, **k: (constraints, [SimpleNamespace(cloud_region="eu-north-1")]),
+    )
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_pick_region_with_dynamic_plan", lambda *a, **k: ("eu-north-1", True, _estimate(), None))
+    folders = []
+
+    def execute(job, constraints, regions, runner, *args, **kwargs):
+        folders.extend(_ckpt_dir(runner._yaml_for_launch(region, True)) for region in ("eu-north-1", "us-west-2"))
+        return run_mod.ExecutionResult(status="completed", exit_code=0)
+
+    monkeypatch.setattr(run_mod, "_execute_dynamic_run", execute)
+    _run(yaml_path, finish_by=finish_by, checkpoint=True)
+
+    [run] = _runs(yaml_path)
+    assert folders == [f"/ckpt/carbonsight/{run.run_id}"] * 2
+
+
+@pytest.mark.parametrize(("overrides", "mounts", "message"), [
+    ({"checkpoint": True}, None, "needs your own S3 bucket"),
+    ({"checkpoint": True, "checkpoint_bucket": "Bad_Name"}, None, "Not a valid S3 bucket name"),
+    ({"checkpoint": True, "checkpoint_bucket": "b-ok", "resume": "../x"}, None, "--resume takes a run ID"),
+    ({"checkpoint": True, "checkpoint_bucket": "b-ok"}, {"/ckpt/": "s3://d"}, "already mounts /ckpt"),
+    ({"checkpoint": True, "checkpoint_bucket": "b-ok"}, {"/ckpt/data": "s3://d"}, "already mounts /ckpt/data"),
+    ({"checkpoint": True, "checkpoint_bucket": "b-ok"}, {"/ckpt/.": "s3://d"}, "already mounts /ckpt/."),
+    ({"checkpoint": True, "checkpoint_bucket": "b-ok"}, {"//ckpt": "s3://d"}, "already mounts //ckpt"),
+    ({"checkpoint_interval": 500}, None, "need --checkpoint"),
+    ({"resume": "abc"}, None, "need --checkpoint"),
+    ({"checkpoint_bucket": "b-ok"}, None, "need --checkpoint"),
+])
+def test_bad_checkpoint_settings_stop_before_any_call(harness, monkeypatch, capsys, overrides, mounts, message):
+    yaml_path, calls = harness
+    if mounts:
+        yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "file_mounts": mounts}))
+    monkeypatch.setattr(job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig(checkpoint_bucket=None)))
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: pytest.fail("WattTime was reached"))
+
+    with pytest.raises(typer.Exit) as exc:
+        _run(yaml_path, **overrides)
+
+    assert exc.value.exit_code == 1
+    [line] = capsys.readouterr().err.strip().splitlines()
+    assert message in line
+    assert calls["launches"] == []

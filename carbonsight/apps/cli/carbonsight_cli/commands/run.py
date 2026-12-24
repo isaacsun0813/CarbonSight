@@ -19,7 +19,7 @@ from pathlib import Path
 
 import typer
 import yaml
-from carbonsight_core.checkpoint import DEFAULT_CKPT_MOUNT, Checkpoint
+from carbonsight_core.checkpoint import DEFAULT_SAVE_INTERVAL, Checkpoint, parse_bucket
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
@@ -1140,7 +1140,8 @@ class LaunchOptions:
     db_path: Path | None = None
     checkpoint: bool = False
     checkpoint_bucket: str | None = None
-    checkpoint_interval: int = 500
+    checkpoint_interval: int | None = None
+    resume: str | None = None
     live_pricing: bool = False
     static_pricing: bool = False
     finish_by: datetime | None = None
@@ -1181,6 +1182,7 @@ class _LaunchContext:
     effective_carbon_budget: float | None
     effective_carbon_price: float
     max_delay_hours: float
+    run_id: str
     estimates: list[EstimateResult] = field(default_factory=list)
     dynamic_plan: DynamicPlanResult | None = None
     cloud: str = "aws"
@@ -1192,7 +1194,6 @@ class _LaunchContext:
     advisor_bands: dict[str, int] | None = None
     plan_constraints: PlanConstraints | None = None
     region_inputs: list[RegionPlanInput] | None = None
-    run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     spot_instance_type: str = ""
     prices: PriceTable | None = None
     ordinary_spot_regions: list[str] = field(default_factory=list)
@@ -1243,10 +1244,73 @@ def _explicit_aws_region(task: dict) -> str | None:
     return next(iter(regions), None)
 
 
+def _resume_folder(options: LaunchOptions, bucket: str) -> str:
+    """The folder ``--resume`` continues in; ``ValueError`` if the run cannot be resumed."""
+    db_path = _resolve_db_path(options.db_path)
+    runs = []
+    if db_path.exists():
+        with RunLedger(db_path) as ledger:
+            runs = ledger.all()
+    run = next((row for row in runs if row.run_id == options.resume), None)
+    if run is None:
+        typer.echo(
+            f"Warning: No local record of run {options.resume}. "
+            "If its folder does not exist, the job starts from the beginning.",
+            err=True,
+        )
+        return options.resume
+    if run.checkpoint_uri is None:
+        raise ValueError(f"Run {run.run_id} has no recorded checkpoint, so there is nothing to resume.")
+    recorded_bucket, _, folder = run.checkpoint_uri.removeprefix("s3://").rstrip("/").split("/")
+    if recorded_bucket != bucket:
+        raise ValueError(f"Run {run.run_id} saved its checkpoints in bucket {recorded_bucket}, not {bucket}.")
+    # A later resume of the same folder may be the job that is still running.
+    latest = [row for row in runs if row.checkpoint_uri == run.checkpoint_uri][-1]
+    for row in {run.run_id: run, latest.run_id: latest}.values():
+        if row.status not in {"completed", "failed"}:
+            typer.echo(
+                f"Warning: run {row.run_id} may still be active (status {row.status}). "
+                "Two jobs in one folder overwrite each other's checkpoints.",
+                err=True,
+            )
+    return folder
+
+
+def _checkpoint_for_run(task: dict, options: LaunchOptions, config: Config, run_id: str) -> Checkpoint:
+    """Checkpoint settings for this launch; exit 1 if they cannot be used."""
+    run_block = task.get("run")
+    if not isinstance(run_block, str) or not run_block.strip():
+        typer.echo("Error: --checkpoint needs a `run` command in the task YAML.", err=True)
+        raise typer.Exit(1)
+    bucket = config.checkpoint_bucket if options.checkpoint_bucket is None else options.checkpoint_bucket
+    if not bucket:
+        typer.echo("Error: --checkpoint needs your own S3 bucket. Pass --checkpoint-bucket NAME.", err=True)
+        raise typer.Exit(1)
+    if options.resume is not None and not re.fullmatch(r"[A-Za-z0-9-]{1,64}", options.resume):
+        typer.echo("Error: --resume takes a run ID: letters, digits and hyphens, at most 64.", err=True)
+        raise typer.Exit(1)
+    interval = DEFAULT_SAVE_INTERVAL if options.checkpoint_interval is None else options.checkpoint_interval
+    try:
+        folder_id = run_id if options.resume is None else _resume_folder(options, parse_bucket(bucket))
+        checkpoint = Checkpoint.for_run(bucket, folder_id, interval)
+        checkpoint.apply(task)  # fail now, before any WattTime or AWS call
+    except ValueError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from err
+
+    typer.echo("Your script must save to and load from CARBONSIGHT_CKPT_DIR itself.", err=True)
+    typer.echo(f"Checkpoints: {checkpoint.uri}", err=True)
+    return checkpoint
+
+
 def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchContext:
     """Validate inputs and construct the provider clients used at launch."""
     if options.poll_seconds <= 0 or options.idle_tick_hours <= 0:
         typer.echo("Error: --poll-seconds and --idle-tick-hours must be positive.", err=True)
+        raise typer.Exit(1)
+    checkpoint_flags = (options.resume, options.checkpoint_bucket, options.checkpoint_interval)
+    if not options.checkpoint and any(flag is not None for flag in checkpoint_flags):
+        typer.echo("Error: --resume, --checkpoint-bucket and --checkpoint-interval need --checkpoint.", err=True)
         raise typer.Exit(1)
 
     ensure_job_inputs(yaml_path, options.gpu_util)
@@ -1273,6 +1337,15 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     config = load_config(
         live_pricing=options.live_pricing, static_pricing=options.static_pricing
     )
+    run_id = uuid.uuid4().hex[:12]
+    checkpoint = None
+    if options.checkpoint:
+        checkpoint = _checkpoint_for_run(task, options, config, run_id)
+    elif options.use_spot:
+        typer.echo(
+            "Warning: no --checkpoint. If AWS reclaims the Spot machine, the job restarts from the beginning.",
+            err=True,
+        )
     if not config.watttime_username or not config.watttime_password:
         typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD.", err=True)
         raise typer.Exit(1)
@@ -1300,26 +1373,6 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 
     gpu_spec = aws_instance_for_job(job)
 
-    checkpoint = None
-    if options.checkpoint:
-        run_block = task.get("run")
-        if not isinstance(run_block, str) or not run_block.strip():
-            typer.echo("Error: --checkpoint needs a `run` command in the task YAML.", err=True)
-            raise typer.Exit(1)
-        bucket = options.checkpoint_bucket
-        storage = {"source": bucket} if bucket else {"name": f"carbonsight-ckpt-{task.get('name', 'carbonsight-job')}"}
-        checkpoint = Checkpoint(
-            storage={**storage, "mode": "MOUNT"},
-            directory=DEFAULT_CKPT_MOUNT,
-            save_steps=options.checkpoint_interval,
-        )
-        typer.echo("Your script must save to and load from CARBONSIGHT_CKPT_DIR itself.", err=True)
-    elif options.use_spot:
-        typer.echo(
-            "Warning: no --checkpoint. If AWS reclaims the Spot machine, the job restarts from the beginning.",
-            err=True,
-        )
-
     return _LaunchContext(
         yaml_path=yaml_path,
         task=task,
@@ -1335,6 +1388,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         effective_carbon_budget=effective_carbon_budget,
         effective_carbon_price=effective_carbon_price,
         max_delay_hours=max_delay_hours,
+        run_id=run_id,
         use_spot=options.use_spot,
         # The deadline loop relaunches by itself; other Spot jobs need SkyPilot managed jobs to restart.
         managed=options.managed or (options.use_spot and effective_finish_by is None),
@@ -1562,6 +1616,8 @@ def _dispatch_launch(ctx: _LaunchContext) -> ExecutionResult | None:
         )
         raise typer.Exit(exit_code)
 
+    if ctx.checkpoint is not None:
+        typer.echo(f"Continue later with --resume {ctx.checkpoint.directory.rsplit('/', 1)[1]}", err=True)
     if ctx.effective_finish_by is not None:
         return _execute_deadline_launch(ctx)
     return _execute_foreground_launch(ctx, patched, sky_cwd)
@@ -1723,7 +1779,8 @@ def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
     decision_utc = options.clock() if options.clock else datetime.now(UTC)
     baseline = ctx.ranking.immediate_on_demand_baseline(ctx.job, decision_utc, region_pin=ctx.explicit_region)
     with RunLedger(ctx.db_path) as ledger:
-        ledger.start(ctx.run_id, ctx.job, baseline)
+        uri = ctx.checkpoint.uri if ctx.checkpoint else None
+        ledger.start(ctx.run_id, ctx.job, baseline, checkpoint_uri=uri)
         try:
             outcome = _plan_and_dispatch(ctx, ledger)
         except KeyboardInterrupt:
@@ -1794,12 +1851,17 @@ def run_cmd(
     checkpoint_bucket: str | None = typer.Option(
         None,
         "--checkpoint-bucket",
-        help="S3 bucket URI for checkpoint storage (default: auto-managed SkyPilot Storage).",
+        help="Your own S3 bucket for checkpoints (default: CARBONSIGHT_CHECKPOINT_BUCKET).",
     ),
-    checkpoint_interval: int = typer.Option(
-        500,
+    checkpoint_interval: int | None = typer.Option(
+        None,
         "--checkpoint-interval",
-        help="Sets CARBONSIGHT_SAVE_STEPS for your script.",
+        help="Sets CARBONSIGHT_SAVE_STEPS for your script (default: 500).",
+    ),
+    resume: str | None = typer.Option(
+        None,
+        "--resume",
+        help="With --checkpoint: continue from the checkpoints of an earlier run ID.",
     ),
     live_pricing: bool = typer.Option(
         False,
@@ -1876,6 +1938,7 @@ def run_cmd(
             checkpoint=checkpoint,
             checkpoint_bucket=checkpoint_bucket,
             checkpoint_interval=checkpoint_interval,
+            resume=resume,
             live_pricing=live_pricing,
             static_pricing=static_pricing,
             finish_by=parsed_finish_by,
