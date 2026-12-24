@@ -1,5 +1,6 @@
 """Pytest config; load dotenv for E2E if present."""
 import os
+import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,11 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ["AWS_CONFIG_FILE"] = os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.devnull
     os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
     os.environ["CARBONSIGHT_LIVE_AWS_PRICING"] = "false"
+    os.environ["CARBONSIGHT_CONFIG"] = os.path.join(tempfile.mkdtemp(), "absent.toml")
+    os.environ["HOME"] = os.environ["USERPROFILE"] = tempfile.mkdtemp()
+    os.environ["PYTHON_DOTENV_DISABLED"] = "true"  # a developer's `.env` can hold a real login
+    for name in ("CARBONSIGHT_MAX_COST_PREMIUM", "CARBONSIGHT_USE_SPOT", "CARBONSIGHT_CHECKPOINT_BUCKET"):
+        os.environ.pop(name, None)
     for name in (
         "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
         "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",

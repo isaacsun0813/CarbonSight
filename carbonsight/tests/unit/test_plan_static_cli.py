@@ -47,6 +47,7 @@ def _stub_external_inputs(monkeypatch, tmp_path: Path, *, with_regions: bool = T
             watttime_username="user",
             watttime_password="password",
             live_aws_pricing=False,
+            max_cost_premium=0.20,
         ),
     )
     monkeypatch.setattr(plan_static, "WattTimeClient", lambda config: object())

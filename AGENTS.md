@@ -41,7 +41,7 @@ If docs and code disagree, **fix the doc or the code in the same PR**—do not l
 
 - Match **naming, typing, and structure** of the file you edit.
 - Prefer **clear data** (`JobSpec`, `EstimateResult`) and **small functions** over deep inheritance.
-- **Secrets**: environment variables only; never commit credentials or raw tokens in cassettes/tests.
+- **Secrets**: environment variables or the 0600 config file written by `carbonsight setup`; never commit credentials or raw tokens in cassettes/tests.
 
 ---
 

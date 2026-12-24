@@ -384,6 +384,8 @@ These are public list prices. Private discounts, Savings Plans and credits are n
 | Persistent run ledger (SQLite) | `.../tracking.py` |
 | Checkpoint core (task YAML changes) | `.../checkpoint.py` |
 | Checkpoint shim (remote SIGTERM wrapper) | `.../checkpoint_shim.py` |
+| Config (environment, then `~/.carbonsight/config.toml`) | `.../config.py` |
+| Setup checks | `carbonsight/apps/cli/carbonsight_cli/setup_checks.py` |
 | CLI commands | `carbonsight/apps/cli/carbonsight_cli/commands/` |
 | API routes | `carbonsight/apps/api/carbonsight_api/routes/` |
 

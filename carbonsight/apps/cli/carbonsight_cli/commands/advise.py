@@ -18,6 +18,8 @@ from carbonsight_cli.commands.job_setup import (
     load_prices,
     load_registry,
     rank_or_exit,
+    require_watttime_login,
+    resolve_preferences,
     resolve_registry_file,
 )
 
@@ -28,12 +30,13 @@ def run_advise(
     explain: bool = False,
     json_out: bool = False,
     registry_path: Path | None = None,
-    max_cost_premium: float = 0.20,
+    max_cost_premium: float | None = None,
     gpu_util: float | None = None,
     nvidia_smi: bool = False,
     live_pricing: bool = False,
     static_pricing: bool = False,
-    use_spot: bool = False,
+    use_spot: bool | None = None,
+    default_spot: bool = False,
 ) -> None:
     """Shared implementation for ``advise`` and ``train``."""
     ensure_job_inputs(yaml_path, gpu_util)
@@ -42,9 +45,10 @@ def run_advise(
     reg = load_registry(resolve_registry_file(registry_path))
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
-    if not config.watttime_username or not config.watttime_password:
-        typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD to get recommendations.", err=True)
-        raise typer.Exit(1)
+    require_watttime_login(config)
+    max_cost_premium, use_spot = resolve_preferences(
+        config, max_cost_premium, use_spot, default_spot=default_spot,
+    )
 
     watt_time = WattTimeClient(config)
     ranking = AwsRegionRankingService(
@@ -113,8 +117,8 @@ def advise(
     explain: bool = typer.Option(False, "--explain", help="Show top drivers"),
     json_out: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
-    max_cost_premium: float = typer.Option(
-        0.20, "--max-cost-premium", min=0.0,
+    max_cost_premium: float | None = typer.Option(
+        None, "--max-cost-premium", min=0.0,
         help=(
             "How much extra cost (as a fraction) you'll tolerate for a greener region. "
             "Default 0.20 = up to 20%% above the cheapest region. "
@@ -141,8 +145,8 @@ def advise(
         "--static-pricing",
         help="Use the packaged AWS public price list instead of live prices.",
     ),
-    spot: bool = typer.Option(
-        False,
+    spot: bool | None = typer.Option(
+        None,
         "--spot/--no-spot",
         help="Estimate cost at Spot prices (live, else 35%% of on-demand).",
     ),

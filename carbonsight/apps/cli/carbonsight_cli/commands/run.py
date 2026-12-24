@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -21,6 +22,7 @@ import typer
 import yaml
 from carbonsight_core.checkpoint import DEFAULT_SAVE_INTERVAL, Checkpoint, parse_bucket
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
+from carbonsight_core.cloud.aws.base import HAS_BOTO
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
     aws_instance_for_job,
@@ -81,9 +83,11 @@ from carbonsight_cli.commands.job_setup import (
     parse_duration_hours,
     parse_finish_by,
     rank_or_exit,
+    require_watttime_login,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
+    resolve_preferences,
     resolve_registry_file,
     strip_carbonsight_only_yaml_keys,
 )
@@ -153,10 +157,9 @@ def patch_sky_yaml_with_cloud_region(
 
 
 def _require_sky_cli() -> None:
-    sky_check = subprocess.run(["sky", "--version"], capture_output=True)
-    if sky_check.returncode != 0:
+    if shutil.which("sky") is None or subprocess.run(["sky", "--version"], capture_output=True).returncode != 0:
         typer.echo(
-            "SkyPilot not found. Install it with: pip install skypilot[aws]",
+            'SkyPilot not found. Install it with: pip install "carbonsight[launch]"',
             err=True,
         )
         raise typer.Exit(1)
@@ -1131,11 +1134,11 @@ class LaunchOptions:
     skip_preflight: bool = False
     managed: bool = False
     yes: bool = False
-    max_cost_premium: float = 0.20
+    max_cost_premium: float | None = None
     registry_path: Path | None = None
     gpu_util: float | None = None
     nvidia_smi: bool = False
-    use_spot: bool = True
+    use_spot: bool | None = None
     max_delay: str = "0h"
     db_path: Path | None = None
     checkpoint: bool = False
@@ -1337,6 +1340,10 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     config = load_config(
         live_pricing=options.live_pricing, static_pricing=options.static_pricing
     )
+    max_cost_premium, use_spot = resolve_preferences(
+        config, options.max_cost_premium, options.use_spot, default_spot=True,
+    )
+    options = replace(options, max_cost_premium=max_cost_premium, use_spot=use_spot)
     run_id = uuid.uuid4().hex[:12]
     checkpoint = None
     if options.checkpoint:
@@ -1346,9 +1353,9 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
             "Warning: no --checkpoint. If AWS reclaims the Spot machine, the job restarts from the beginning.",
             err=True,
         )
-    if not config.watttime_username or not config.watttime_password:
-        typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD.", err=True)
-        raise typer.Exit(1)
+    require_watttime_login(config)
+    if not options.skip_preflight and not HAS_BOTO:
+        typer.echo('Warning: AWS quota and region checks skipped: install "carbonsight[launch]".', err=True)
 
     watt_time = WattTimeClient(config)
     quota_checker = QuotaChecker() if not options.skip_preflight else None
@@ -1815,8 +1822,8 @@ def run_cmd(
     ),
     managed: bool = typer.Option(False, "--managed", help="Use sky jobs launch (managed spot) instead of sky launch"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Pass --yes to SkyPilot (skip confirmation prompt)"),
-    max_cost_premium: float = typer.Option(
-        0.20, "--max-cost-premium", min=0.0,
+    max_cost_premium: float | None = typer.Option(
+        None, "--max-cost-premium", min=0.0,
         help="Max extra cost vs cheapest region (0.20 = up to 20%% more). Greener region wins within budget.",
     ),
     registry_path: Path | None = typer.Option(None, "--registry", help="Override path to registry JSON"),
@@ -1830,8 +1837,8 @@ def run_cmd(
         "--nvidia-smi",
         help="Sample GPU utilization from nvidia-smi on this machine (overrides YAML when successful).",
     ),
-    spot: bool = typer.Option(
-        True,
+    spot: bool | None = typer.Option(
+        None,
         "--spot/--no-spot",
         help="Use spot instances for cost estimates and YAML patch (default: on).",
     ),

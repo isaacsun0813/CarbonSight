@@ -22,14 +22,26 @@ Development (tests + linters):
 pip install -e ".[dev]"
 ```
 
-## Configure (your WattTime account)
-
-Use **your own** [WattTime](https://www.watttime.org/) API credentials—copy [`.env.example`](.env.example) to `.env` (loaded automatically from `carbonsight/` or repo root) or export:
+## Set up
 
 ```bash
-export WATTTIME_USERNAME=...
-export WATTTIME_PASSWORD=...
+carbonsight setup
 ```
+
+It checks what you need, asks only for what is missing, and saves the answers. It creates nothing in AWS.
+
+| Check | Needed for |
+|-------|------------|
+| `rankings`: your own [WattTime](https://www.watttime.org/) login | Everything (required) |
+| `aws`: AWS credentials, in AWS's own files | Launching |
+| `skypilot`: the `sky` command (`pip install "carbonsight[launch]"`) | Launching |
+| `checkpoint_bucket`: your own S3 bucket | `--checkpoint` |
+
+It then offers two defaults, the extra cost you accept for a greener region and Spot or on-demand. Press Enter to keep the current one.
+
+The answers go to `~/.carbonsight/config.toml` (or `CARBONSIGHT_CONFIG`), which only your user can read. The WattTime password is stored there as plain text, and comments you add to the file are not kept. A command flag beats an environment variable, which beats the file; a blank variable counts as not set. You can also skip `setup` and copy [`.env.example`](.env.example) to `.env`, or export `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`.
+
+For scripts and coding agents, `carbonsight setup --check --json` reports without changing anything and `--non-interactive` never prompts. See the [agent guide](apps/cli/carbonsight_cli/AGENT_GUIDE.md).
 
 ## Minimal flow
 
@@ -134,6 +146,7 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--checkpoint` mounts your S3 bucket and passes stop signals to your script (off by default); `--checkpoint-bucket`, `--resume RUN_ID` |
 | `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
+| `carbonsight setup [--check] [--non-interactive] [--json]` | Check your setup and save what is missing |
 | `carbonsight --version` | Print the installed version |
 
 `advise`, `run`, `train`, `plan-static` and `mappings` use the registry shipped in the package; `--registry FILE` replaces it.

@@ -37,6 +37,8 @@ class FakeConfig:
     watttime_password: str = "pass"
     live_aws_pricing: bool = False
     checkpoint_bucket: str | None = "my-ckpts"
+    max_cost_premium: float = 0.20
+    use_spot: bool | None = None
 
 
 def _runs(yaml_path: Path):
@@ -1145,3 +1147,26 @@ def test_bad_checkpoint_settings_stop_before_any_call(harness, monkeypatch, caps
     [line] = capsys.readouterr().err.strip().splitlines()
     assert message in line
     assert calls["launches"] == []
+
+
+def test_saved_preferences_reach_run_and_a_flag_wins(harness, monkeypatch, capsys):
+    yaml_path, calls = harness
+    saved = FakeConfig(use_spot=False, max_cost_premium=0.35)
+    monkeypatch.setattr(job_setup.Config, "from_env", classmethod(lambda cls: saved))
+    monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a, **k: None)
+
+    _run(yaml_path)
+    assert "Using your saved preference: up to 35% extra cost, on-demand." in capsys.readouterr().err
+    _run(yaml_path, use_spot=True, max_cost_premium=0.2)
+    assert "saved preference" not in capsys.readouterr().err
+
+    assert [kwargs["managed"] for _, kwargs in calls["launches"]] == [False, True]
+
+
+def test_missing_boto3_is_said_once(harness, monkeypatch, capsys):
+    yaml_path, _ = harness
+    monkeypatch.setattr(run_mod, "HAS_BOTO", False)
+    for checker in ("QuotaChecker", "InstanceAvailabilityChecker", "EnabledRegionsProvider"):
+        monkeypatch.setattr(run_mod, checker, lambda *a: None)
+    _run(yaml_path, dry_run=True, skip_preflight=False)
+    assert capsys.readouterr().err.count("AWS quota and region checks skipped") == 1

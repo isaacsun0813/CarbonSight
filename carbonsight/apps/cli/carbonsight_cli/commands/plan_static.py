@@ -26,9 +26,11 @@ from carbonsight_cli.commands.job_setup import (
     load_prices,
     load_registry,
     parse_finish_by,
+    require_watttime_login,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
+    resolve_preferences,
     resolve_registry_file,
 )
 
@@ -47,7 +49,7 @@ def run_static_plan(
     finish_by: datetime | None = None,
     carbon_budget_kg: float | None = None,
     carbon_price: float | None = None,
-    max_cost_premium: float = 0.20,
+    max_cost_premium: float | None = None,
     registry_path: Path | None = None,
     gpu_util: float | None = None,
     nvidia_smi: bool = False,
@@ -83,9 +85,8 @@ def run_static_plan(
     rpath = resolve_registry_file(registry_path)
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
-    if not config.watttime_username or not config.watttime_password:
-        typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD.", err=True)
-        raise typer.Exit(1)
+    require_watttime_login(config)
+    max_cost_premium, _ = resolve_preferences(config, max_cost_premium, None, default_spot=None)
 
     registry = load_registry(rpath)
     constraints = PlanConstraints.from_finish_by(
@@ -166,8 +167,8 @@ def plan_static_cmd(
         "--carbon-price",
         help="Shadow price in USD per kg CO2; otherwise uses YAML.",
     ),
-    max_cost_premium: float = typer.Option(
-        0.20,
+    max_cost_premium: float | None = typer.Option(
+        None,
         "--max-cost-premium", min=0.0,
         help="Maximum extra cost versus the cheapest feasible candidate.",
     ),

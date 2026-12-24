@@ -32,6 +32,7 @@ def main() -> None:
 
     socket.socket.connect = _no_network
     WattTimeClient.get_forecast = _flat_forecast
+    os.environ["CARBONSIGHT_CONFIG"] = os.devnull
     os.environ["WATTTIME_USERNAME"] = os.environ["WATTTIME_PASSWORD"] = "stub"
 
     with tempfile.TemporaryDirectory() as tmp:

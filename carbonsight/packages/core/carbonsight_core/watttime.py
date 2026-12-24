@@ -28,9 +28,13 @@ class WattTimeAuthError(WattTimeError):
     """WattTime rejected the login."""
 
 
-def assert_moer_units(data: Any) -> None:
+def _require_object(data: Any) -> None:
     if not isinstance(data, dict):
         raise WattTimeError("Invalid WattTime response: expected an object")
+
+
+def assert_moer_units(data: Any) -> None:
+    _require_object(data)
     points = data.get("data", [])
     meta = data.get("meta", {})
     if not isinstance(points, list) or any(not isinstance(point, dict) for point in points):
@@ -71,11 +75,20 @@ class WattTimeClient:
             )
         r.raise_for_status()
         data = r.json()
+        _require_object(data)
         self._token = data.get("token")
         if not self._token:
             raise WattTimeError("No token in login response")
         # Token ~30 min; cache for 25 min to be safe
         self._token_expires_at = time.time() + 25 * 60
+
+    def check_login(self) -> None:
+        """Log in once; ``WattTimeAuthError`` if rejected, ``WattTimeError`` if it cannot be checked."""
+        try:
+            with httpx.Client() as client:
+                self._ensure_token(client)
+        except (httpx.HTTPError, ValueError) as err:
+            raise WattTimeError(f"Could not check the WattTime login ({type(err).__name__}).") from err
 
     def _request(
         self,

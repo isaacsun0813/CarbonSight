@@ -28,6 +28,7 @@ Key behavior from the code:
 - **Ranking policy**: sort by lowest `expected_co2_kg_mean`, then apply a **cost ceiling** based on `--max-cost-premium` vs the cheapest region.
 - **GPU utilization**: fix `JobSpec.gpu_utilization` via `--gpu-util 0..1` or `--nvidia-smi` on `advise`/`run`/`train` (otherwise power model samples 0.6–0.9).
 - **Registry required**: the CLI loads a mapping registry JSON (defaults to the seeded file shipped in the package).
+- **Setup**: `carbonsight setup` checks the WattTime login, AWS credentials, SkyPilot and the checkpoint bucket from one list (`carbonsight_cli/setup_checks.py`), and saves the login, bucket, cost premium and Spot preference to `~/.carbonsight/config.toml` (mode 0600, or `CARBONSIGHT_CONFIG`). A flag beats an environment variable, which beats the file.
 - **AWS pricing**: live prices for your account by default when boto3 finds credentials, otherwise the packaged, dated copy of AWS's public price list (`--static-pricing` or `CARBONSIGHT_LIVE_AWS_PRICING=0` forces it). Output names the source and date. Public list prices only: no private discounts, Savings Plans or credits. IAM: `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory`, `ec2:DescribeRegions`.
 - **Credentials and carbon data required**: without WattTime credentials, with a rejected login, or when no region has a forecast, the CLI prints one error and exits 1. A region without a forecast is left out; only a region pinned in the YAML can still launch (`run`, no deadline, no carbon budget), with carbon shown as `unknown`.
 
