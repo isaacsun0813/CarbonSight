@@ -52,18 +52,15 @@ Table or JSON
 - **Return `JobSpec(...)`**  
   Pydantic model: validates types and constraints. **Best practice**: use a single canonical type (JobSpec) so the rest of the app doesn't depend on raw dicts.
 
-### 3.3 Registry path (`resolve_registry_json_file`, `paths` module)
+### 3.3 Registry path (`resolve_registry_file`, in `job_setup.py`)
 
-- **`Path(__file__).resolve().parents[4]`**  
-  Goes from this file up to repo root (4 levels: commands → carbonsight_cli → cli → apps → carbonsight). **Best practice**: resolve paths from `__file__` so they work regardless of current working directory; comment why `parents[4]` so future readers understand.
+- **`--registry`, else the packaged file**  
+  The default is **`DEFAULT_REGISTRY_PATH`** in `mapping/registry.py`, the `seed_registry.json` next to that module, so it works from a checkout or an installed wheel in any directory. A path that does not exist exits 1 and is named; no other folder is searched.
 
 ### 3.4 `advise()` – main command
 
 - **Fail fast on missing input**  
   Check `yaml_path.exists()` and registry path before doing work. **Best practice**: validate inputs at the top; exit with a clear message and non-zero code (`typer.Exit(1)`).
-
-- **Registry fallback**  
-  If default path doesn't exist, try CWD-relative candidates. Using `next((c for c in candidates if c.exists()), None)` is a clear, one-expression way to pick the first existing path. **Best practice**: one obvious way to express “first match”; avoid manual loop + break when a comprehension or `next()` fits.
 
 - **Credentials check**  
   If WattTime env vars are missing, print one message and exit 1. **Best practice**: don’t make API calls when you know they’ll fail.

@@ -104,9 +104,7 @@ def harness(tmp_path: Path, monkeypatch):
         return 0
 
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
-    monkeypatch.setattr(
-        job_setup, "resolve_registry_json_file", lambda *a, **k: registry_path
-    )
+    monkeypatch.setattr(job_setup, "DEFAULT_REGISTRY_PATH", registry_path)
     monkeypatch.setattr(
         job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig())
     )

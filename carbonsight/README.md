@@ -133,6 +133,9 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
 | `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
+| `carbonsight --version` | Print the installed version |
+
+`advise`, `run`, `train`, `plan-static` and `mappings` use the registry shipped in the package; `--registry FILE` replaces it.
 
 `advise` and `run` rank on each grid's average forecast MOER over the whole job and print the window, for example `Forecast window: 2026-01-01 00:00 to 2026-01-06 00:00 UTC (last 48h extrapolated from the forecast's final 24h)`. WattTime forecasts stop at 72h.
 
@@ -148,7 +151,7 @@ uvicorn carbonsight_api.main:app --reload
 ```
 
 - `GET /health`
-- `POST /v1/recommendations` — same inputs as a `JobSpec` (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for a missing registry, missing or rejected WattTime credentials, or no carbon data
+- `POST /v1/recommendations` — same inputs as a `JobSpec` (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
 - `POST /v1/mappings/revalidate` — drift check against bundled registry (needs WattTime creds)
 
 Validate mappings (CI-friendly without creds):

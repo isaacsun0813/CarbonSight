@@ -6,7 +6,11 @@ from pathlib import Path
 import typer
 from carbonsight_core.config import Config
 from carbonsight_core.mapping.refresh import RefreshReport, refresh_registry_mappings
-from carbonsight_core.mapping.registry import Registry, write_registry_json
+from carbonsight_core.mapping.registry import (
+    DEFAULT_REGISTRY_PATH,
+    Registry,
+    write_registry_json,
+)
 from carbonsight_core.mapping.validate import (
     DriftReport,
     drift_report_to_dict,
@@ -14,12 +18,9 @@ from carbonsight_core.mapping.validate import (
     skipped_drift_report_to_dict,
     validate_registry_mappings,
 )
-from carbonsight_core.paths import (
-    carbonsight_package_root_from_cli_command_file,
-    registry_json_path,
-    resolve_registry_json_file,
-)
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
+
+from carbonsight_cli.commands.job_setup import resolve_registry_file
 
 mappings_group = typer.Typer(help="Mapping registry and drift checks")
 
@@ -80,13 +81,7 @@ def validate(
     ),
 ) -> None:
     """Run drift checks (region-from-loc vs stored); print diff and confidence."""
-    package_root = carbonsight_package_root_from_cli_command_file(Path(__file__))
-    registry_path = resolve_registry_json_file(
-        registry_path, carbonsight_package_root=package_root, cwd=Path.cwd()
-    )
-    if not registry_path.exists():
-        typer.echo("No registry found. Use --registry.", err=True)
-        raise typer.Exit(1)
+    registry_path = resolve_registry_file(registry_path)
 
     config = Config.from_env()
     if not config.watttime_username or not config.watttime_password:
@@ -137,13 +132,7 @@ def refresh(
     out: Path | None = typer.Option(None, "--out", help="Output path when using --write"),
 ) -> None:
     """Re-resolve WattTime regions from site coordinates; dry-run by default."""
-    package_root = carbonsight_package_root_from_cli_command_file(Path(__file__))
-    registry_path = resolve_registry_json_file(
-        registry_path, carbonsight_package_root=package_root, cwd=Path.cwd(),
-    )
-    if not registry_path.exists():
-        typer.echo("No registry found. Use --registry.", err=True)
-        raise typer.Exit(1)
+    registry_path = resolve_registry_file(registry_path)
 
     config = Config.from_env()
     if not config.watttime_username or not config.watttime_password:
@@ -164,11 +153,10 @@ def refresh(
         typer.echo("Dry-run: no file written (use --write to persist).")
         return
 
-    bundled_seed = registry_json_path(package_root).resolve()
     write_path = out.resolve() if out is not None else registry_path.resolve()
-    if write_path == bundled_seed and out is None:
+    if write_path == DEFAULT_REGISTRY_PATH.resolve():
         typer.echo(
-            "Refusing to overwrite bundled seed_registry.json in place. "
+            "Refusing to overwrite bundled seed_registry.json. "
             "Use --out to write a copy elsewhere.",
             err=True,
         )

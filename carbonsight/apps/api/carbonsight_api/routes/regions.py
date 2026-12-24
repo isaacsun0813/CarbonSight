@@ -1,22 +1,16 @@
 """GET /v1/regions -> cloud regions + mapping confidence."""
 
-from pathlib import Path
+from carbonsight_core.mapping.registry import Registry
+from fastapi import APIRouter, Depends
 
-from fastapi import APIRouter, Request
+from carbonsight_api.deps import get_registry
 
 router = APIRouter()
 
 
 @router.get("/regions")
-def get_regions(request: Request) -> list[dict]:
+def get_regions(reg: Registry = Depends(get_registry)) -> list[dict]:
     """Return cloud regions with mapping confidence."""
-    rpath: Path = getattr(request.app.state, "registry_path", None)
-    if not rpath or not rpath.exists():
-        return []
-    from carbonsight_core.mapping.registry import Registry
-
-    reg = Registry()
-    reg.load_json(rpath)
     out = []
     for entry in reg.all_regions():
         out.append({

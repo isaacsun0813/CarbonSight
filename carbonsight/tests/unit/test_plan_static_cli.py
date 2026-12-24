@@ -39,9 +39,7 @@ def _stub_external_inputs(monkeypatch, tmp_path: Path, *, with_regions: bool = T
             return []
 
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
-    monkeypatch.setattr(
-        job_setup, "resolve_registry_json_file", lambda *args, **kwargs: registry_path,
-    )
+    monkeypatch.setattr(job_setup, "DEFAULT_REGISTRY_PATH", registry_path)
     monkeypatch.setattr(
         job_setup.Config,
         "from_env",

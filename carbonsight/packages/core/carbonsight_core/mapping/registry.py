@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 
 from carbonsight_core.heuristics.mapping_recency import MappingRecency
 
+DEFAULT_REGISTRY_PATH = Path(__file__).parent / "seed_registry.json"
+
 
 class CloudSite(BaseModel):
     """One physical site (lat/lon) for a cloud region."""

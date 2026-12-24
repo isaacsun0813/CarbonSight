@@ -25,12 +25,8 @@ from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
-from carbonsight_core.mapping.registry import Registry
+from carbonsight_core.mapping.registry import DEFAULT_REGISTRY_PATH, Registry
 from carbonsight_core.models import ForecastWindow, JobSpec, RegionRanking
-from carbonsight_core.paths import (
-    carbonsight_package_root_from_cli_command_file,
-    resolve_registry_json_file,
-)
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.telemetry.nvidia_smi import sample_mean_gpu_utilization_from_nvidia_smi
 from carbonsight_core.watttime import WattTimeAuthError
@@ -302,15 +298,12 @@ def load_job_spec(
 
 
 def resolve_registry_file(registry_path: Path | None) -> Path:
-    """Resolve the registry JSON path; exit 1 if it does not exist."""
-    package_root = carbonsight_package_root_from_cli_command_file(Path(__file__))
-    rpath: Path = resolve_registry_json_file(
-        registry_path, carbonsight_package_root=package_root, cwd=Path.cwd()
-    )
-    if not rpath.exists():
-        typer.echo("No registry found. Use --registry or add seed_registry.json.", err=True)
+    """``registry_path``, else the packaged registry; exit 1 if it does not exist."""
+    path = registry_path or DEFAULT_REGISTRY_PATH
+    if not path.exists():
+        typer.echo(f"Error: registry file not found: {path}", err=True)
         raise typer.Exit(1)
-    return rpath
+    return path
 
 
 def load_registry(registry_file: Path) -> Registry:
