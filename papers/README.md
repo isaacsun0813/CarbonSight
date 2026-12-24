@@ -1,13 +1,13 @@
 # Scheduling research references
 
-Original PDFs downloaded from the linked primary sources on November 18, 2026.
 The papers retain their authors' copyright and publication terms; CarbonSight's
-MIT license does not apply to them. PDFs are unchanged.
+MIT license does not apply to them. Only SkyNomad has a local copy, unchanged from
+the arXiv PDF downloaded on November 18, 2026. Read the others at USENIX.
 
 | Paper | Local PDF | Primary source |
 |---|---|---|
-| Zongheng Yang et al., **SkyPilot: An Intercloud Broker for Sky Computing**, NSDI 2023 | [PDF](skypilot-nsdi23.pdf) | [USENIX](https://www.usenix.org/conference/nsdi23/presentation/yang-zongheng) |
-| Zhanghao Wu et al., **Can't Be Late: Optimizing Spot Instance Savings under Deadlines**, NSDI 2024 | [PDF](cant-be-late-nsdi24.pdf) | [USENIX](https://www.usenix.org/conference/nsdi24/presentation/wu-zhanghao) |
+| Zongheng Yang et al., **SkyPilot: An Intercloud Broker for Sky Computing**, NSDI 2023 | Not stored here | [USENIX](https://www.usenix.org/conference/nsdi23/presentation/yang-zongheng) |
+| Zhanghao Wu et al., **Can't Be Late: Optimizing Spot Instance Savings under Deadlines**, NSDI 2024 | Not stored here | [USENIX](https://www.usenix.org/conference/nsdi24/presentation/wu-zhanghao) |
 | Zhifei Li et al., **SkyNomad: On Using Multi-Region Spot Instances to Minimize AI Batch Job Cost**, arXiv:2601.06520v1, 2026 | [PDF](skynomad-2026.pdf) | [arXiv](https://arxiv.org/abs/2601.06520v1), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
 
 ## Runtime and deadlines

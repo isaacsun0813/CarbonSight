@@ -4,7 +4,7 @@
 
 Please **do not** open a public GitHub issue for undisclosed security problems.
 
-Email or DM the maintainers (use contact info on the GitHub org or profile if available), or open a **private security advisory** via GitHub **Security → Advisories** if enabled on this repository.
+Report it privately through [GitHub security advisories](https://github.com/isaacsun0813/CarbonSight/security/advisories/new).
 
 ## Credentials
 

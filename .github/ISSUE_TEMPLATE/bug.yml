@@ -1,0 +1,33 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove passwords, keys and account IDs from anything you paste.
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and task YAML
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: CarbonSight version, Python version and OS
+      description: "`carbonsight --version` and `python --version`"
+    validations:
+      required: true
