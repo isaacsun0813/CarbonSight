@@ -1,26 +1,33 @@
-# CarbonSight (Python package)
+# CarbonSight
 
-CLI and library to **rank AWS regions by estimated operational CO₂** for a GPU job (WattTime marginal MOER + power model), with optional **SkyPilot** launch.
+CarbonSight ranks AWS regions by the estimated CO₂ of a GPU training job (WattTime marginal emissions and a power model) and can launch the job there with SkyPilot. The kg figures are estimates, costs are public list prices, and no live end-to-end run has been done. See the [project README](https://github.com/isaacsun0813/CarbonSight/blob/main/README.md) for what is not proven, what launching creates and what the free WattTime plan covers, and the [methodology](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md).
 
-**“More efficient” here means lower estimated electricity-related emissions for the same job spec**, not faster wall-clock training. You still choose cost vs. carbon using `--max-cost-premium`.
+## Quick start
 
-## Who this is for
-
-- Teams running **ML training on AWS** who want a **data-informed default** for **which region** to use.
-- Anyone using **SkyPilot** who can point at a **YAML** describing accelerators and duration.
-
-## Install
+Python 3.11 or later. There is no PyPI release yet.
 
 ```bash
-cd carbonsight
-pip install -e .
+python3 -m venv .venv && source .venv/bin/activate
+pip install "git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"
+carbonsight demo
+carbonsight setup
 ```
 
-Development (tests + linters):
+`demo` needs no account and shows made-up sample data. The rest needs your own WattTime login.
 
 ```bash
-pip install -e ".[dev]"
+cat > job.yaml <<'EOF_JOB'
+workdir: .
+duration: 2h
+resources:
+  accelerators: T4:1
+run: |
+  python train.py
+EOF_JOB
+carbonsight advise --yaml job.yaml
 ```
+
+To launch, install the `launch` extra: `pip install "carbonsight[launch] @ git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"`. **SkyPilot copies the login files it finds for any cloud, not only AWS, to the machines it launches**, such as `~/.aws/credentials`, the files under `~/.config/gcloud` and `~/.kube/config` (checked in SkyPilot 0.15.0). Launch from a user account or machine that holds only the logins the job needs.
 
 ## Set up
 
@@ -34,12 +41,12 @@ It checks what you need, asks only for what is missing, and saves the answers. I
 |-------|------------|
 | `rankings`: your own [WattTime](https://www.watttime.org/) login, or a CarbonSight API key | Everything (required) |
 | `aws`: AWS credentials, in AWS's own files | Launching |
-| `skypilot`: the `sky` command (`pip install "carbonsight[launch]"`) | Launching |
+| `skypilot`: the `sky` command (the `launch` extra) | Launching |
 | `checkpoint_bucket`: your own S3 bucket | `--checkpoint` |
 
 It then offers two defaults, the extra cost you accept for a greener region and Spot or on-demand. Press Enter to keep the current one.
 
-The answers go to `~/.carbonsight/config.toml` (or `CARBONSIGHT_CONFIG`), which only your user can read. The WattTime password is stored there as plain text, and comments you add to the file are not kept. A command flag beats an environment variable, which beats the file; a blank variable counts as not set. You can also skip `setup` and copy [`.env.example`](.env.example) to `.env`, or export `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`.
+The answers go to `~/.carbonsight/config.toml` (or `CARBONSIGHT_CONFIG`), which only your user can read. The WattTime password is stored there as plain text, and comments you add to the file are not kept. A command flag beats an environment variable, which beats the file; a blank variable counts as not set. You can also skip `setup` and copy [`.env.example`](https://github.com/isaacsun0813/CarbonSight/blob/main/carbonsight/.env.example) to `.env`, or export `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`.
 
 ### Where rankings come from
 
@@ -49,13 +56,13 @@ A hosted request sends the GPU type and count, instance type, node count, CPUs, 
 
 In hosted mode `--finish-by` and `--max-delay` are not available, baseline and post-run carbon show as unavailable, and a job under one hour is estimated as one hour and scaled down. `plan-static` and `mappings` need a WattTime login.
 
-For scripts and coding agents, `carbonsight setup --check --json` reports without changing anything and `--non-interactive` never prompts. See the [agent guide](apps/cli/carbonsight_cli/AGENT_GUIDE.md).
+For scripts and coding agents, `carbonsight setup --check --json` reports without changing anything and `--non-interactive` never prompts. See the [agent guide](https://github.com/isaacsun0813/CarbonSight/blob/main/carbonsight/apps/cli/carbonsight_cli/AGENT_GUIDE.md).
 
 ## Minimal flow
 
 ### Option A — one task YAML (recommended)
 
-Write a **SkyPilot-style YAML** with optional CarbonSight planning fields. Example: [`../examples/skypilot/train.yaml`](../examples/skypilot/train.yaml).
+Write a **SkyPilot-style YAML** with optional CarbonSight planning fields. Example: [`examples/skypilot/train.yaml`](https://github.com/isaacsun0813/CarbonSight/blob/main/examples/skypilot/train.yaml).
 
 ```yaml
 duration: 30m
@@ -82,7 +89,7 @@ Durations, including `--max-delay`, combine `d`, `h`, `m` and `s` in that order,
 CarbonSight reads `duration` and `carbonsight.*` for estimates/planning, then **strips** those keys before SkyPilot launch. GPU power: pass `--gpu-util 0.75` or `--nvidia-smi` on the CLI (not stored in YAML).
 
 GPU power limits come from the source-linked
-[hardware catalog](packages/core/carbonsight_core/estimator/gpu_power_specs.json).
+[hardware catalog](https://github.com/isaacsun0813/CarbonSight/blob/main/carbonsight/packages/core/carbonsight_core/estimator/gpu_power_specs.json).
 For an uncataloged GPU, or a verified deployment-specific limit, supply watts **per GPU**:
 
 ```yaml
@@ -95,7 +102,7 @@ unknown GPU names without a limit are rejected. Estimates still use an assumed i
 floor of 10% of maximum power and a linear utilization curve; they are not measurements.
 A supplied limit overrides the catalog and is labeled as user-provided in result notes.
 Power-model coverage does not imply AWS instance, pricing, or launch support for that GPU.
-Catalog sources are reviewed manually; see [maintenance details](../ARCHITECTURE.md).
+Catalog sources are reviewed manually; see the [methodology](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md#power-model).
 
 1. **Advise** — ranked regions (greenest first, optional cost ceiling):
 
@@ -154,6 +161,9 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--checkpoint` mounts your S3 bucket and passes stop signals to your script (off by default); `--checkpoint-bucket`, `--resume RUN_ID` |
 | `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
+| `carbonsight demo` | Rank a sample job over made-up grid values; no account or network |
+| `carbonsight plan-static --yaml FILE --finish-by TIME` | Print one region, start time and mode; launches nothing |
+| `carbonsight history`, `report`, `dashboard` | Saved runs and estimated savings |
 | `carbonsight setup [--check] [--non-interactive] [--json]` | Check your setup and save what is missing |
 | `carbonsight --version` | Print the installed version |
 
@@ -206,7 +216,7 @@ last = os.path.join(ckpt_dir, "last.ckpt")
 Trainer(callbacks=[save]).fit(model, ckpt_path=last if os.path.exists(last) else None)
 ```
 
-Both save every `--checkpoint-interval` steps and resume from the last save. These periodic saves are your real protection. Saving on interruption is best effort: neither CarbonSight nor SkyPilot reads AWS's Spot interruption notice, so SIGTERM may arrive only as the machine shuts down, or not in time to save. To try anyway, trap SIGTERM, as [`train_stub.py`](../examples/skypilot/train_stub.py) does. The signal goes to every process in the block, so PyTorch `DataLoader` workers stop with an error unless they ignore it:
+Both save every `--checkpoint-interval` steps and resume from the last save. These periodic saves are your real protection. Saving on interruption is best effort: neither CarbonSight nor SkyPilot reads AWS's Spot interruption notice, so SIGTERM may arrive only as the machine shuts down, or not in time to save. To try anyway, trap SIGTERM, as [`train_stub.py`](https://github.com/isaacsun0813/CarbonSight/blob/main/examples/skypilot/train_stub.py) does. The signal goes to every process in the block, so PyTorch `DataLoader` workers stop with an error unless they ignore it:
 
 ```python
 def ignore_stop(worker_id):
@@ -217,7 +227,7 @@ DataLoader(data, num_workers=4, worker_init_fn=ignore_stop)
 
 ## API (optional, experimental)
 
-The API may change and must not be exposed to the internet. Everything except `/health` needs `Authorization: Bearer <key>`; see the [runbook](../docs/HOSTED_RUNBOOK.md) to create one.
+The API may change and must not be exposed to the internet. Everything except `/health` needs `Authorization: Bearer <key>`; see the [runbook](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/HOSTED_RUNBOOK.md) to create one.
 
 ```bash
 pip install -e ".[api]"
@@ -242,19 +252,39 @@ Validate mappings (CI-friendly without creds):
 carbonsight mappings validate --json   # status: skipped without creds; ok or drift with creds
 ```
 
-## Tests
+## AWS permissions
 
-```bash
-pytest tests/unit tests/e2e -q
-```
+These are CarbonSight's own calls. SkyPilot needs its own permissions to launch.
 
-Integration tests that call live WattTime **skip** without credentials. CI runs on every PR (see `.github/workflows/ci.yml`).
+| For | Actions |
+|---|---|
+| Live prices | `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory`, `ec2:DescribeRegions` |
+| `run` preflight | `ec2:DescribeRegions`, `ec2:DescribeInstanceTypeOfferings`, `servicequotas:GetServiceQuota` |
+| A job that names an `instance_type` | `ec2:GetSpotPlacementScores` |
+| `--probe` | `ec2:RunInstances`, `ec2:TerminateInstances`, `ssm:GetParameter` |
+| `--checkpoint`, on the launched machine | `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the bucket |
 
-## Design docs
+`setup` checks the bucket name only and makes no AWS call for it.
 
-- Repo root [`ARCHITECTURE.md`](../ARCHITECTURE.md) — MOER, Monte Carlo, limitations  
-- [`IMPLEMENTATION_PLAN.md`](../IMPLEMENTATION_PLAN.md) — phased scope  
+## WattTime rate limits
+
+From [WattTime's documentation](https://docs.watttime.org/), read on 2026-12-24, per user and per minute: 6,000 tokens for data requests (a forecast costs 1; historical data costs 1 per day requested) and 20 requests to `/login`, `/v3/my-access` and `/v3/maps` together. Over a limit, WattTime answers `429`.
+
+## Environment variables
+
+A command flag beats an environment variable, which beats the saved setup.
+
+| Variable | Purpose |
+|---|---|
+| `WATTTIME_USERNAME`, `WATTTIME_PASSWORD` | Your WattTime login |
+| `CARBONSIGHT_API_KEY`, `CARBONSIGHT_API_URL` | Hosted rankings instead of a WattTime login |
+| `CARBONSIGHT_CONFIG` | Where `setup` saves (default `~/.carbonsight/config.toml`) |
+| `CARBONSIGHT_DB` | Run history (default `~/.carbonsight/runs.db`) |
+| `CARBONSIGHT_CHECKPOINT_BUCKET` | Bucket for `run --checkpoint` |
+| `CARBONSIGHT_MAX_COST_PREMIUM`, `CARBONSIGHT_USE_SPOT` | Saved preferences for `advise` and `run` |
+| `CARBONSIGHT_LIVE_AWS_PRICING` | `0` uses the packaged price list |
+| `REQUEST_TIMEOUT`, `CACHE_TOKENS` | WattTime client settings |
 
 ## License
 
-MIT — see [`../LICENSE`](../LICENSE).
+[MIT](https://github.com/isaacsun0813/CarbonSight/blob/main/LICENSE).

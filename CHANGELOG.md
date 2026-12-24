@@ -19,7 +19,9 @@
 
 - `carbonsight setup` checks what you need and saves your WattTime login and preferences. `--check --json` and `--non-interactive` are for scripts and coding agents.
 - `carbonsight --version`.
-- A `launch` extra that installs SkyPilot and boto3: `pip install "carbonsight[launch]"`.
+- `carbonsight demo`: a ranking over made-up sample data, with no account and no network.
+- `docs/METHODOLOGY.md`. `CURRENT_STATE.md`, `IMPLEMENTATION_PLAN.md` and the advise guide are removed; `ARCHITECTURE.md` is the one current-state document.
+- A `launch` extra that installs SkyPilot and boto3: `pip install "carbonsight[launch] @ git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"`.
 - `run --resume RUN_ID` continues from an earlier run's checkpoints.
 - Live AWS on-demand and Spot prices when AWS credentials exist, with a dated copy of AWS's public price list otherwise. Every output names the source.
 - Durations can be combined, such as `1h30m`.

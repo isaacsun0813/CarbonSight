@@ -5,6 +5,7 @@ from pathlib import Path
 
 import typer
 from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.models import JobSpec, RegionRanking
 from rich.console import Console
 from rich.table import Table
 
@@ -21,6 +22,51 @@ from carbonsight_cli.commands.job_setup import (
     resolve_registry_file,
     uses_hosted_rankings,
 )
+
+
+def print_ranking(
+    result: RegionRanking, job: JobSpec, max_cost_premium: float, *,
+    title: str | None = None, premium_hint: str = "",
+) -> float | None:
+    """Print the table and the lines under it; return the cheapest cost, or None if one is unknown."""
+    costs = [row.expected_cost_usd for row in result.regions]
+    min_cost = None if None in costs else min(costs)
+    premium_pct = int(max_cost_premium * 100)
+    table = Table(title=title or (
+        "Greenest regions (cost unknown)" if min_cost is None
+        else f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})"
+    ))
+    # Cut short, us-west-1 and us-west-2 look the same.
+    table.add_column("Region", style="cyan", no_wrap=True, min_width=len("aws/ap-southeast-1"))
+    table.add_column("IT CO2 mean (kg)" if job.has_duration_estimate else "IT CO2 (kg/h)", justify="right")
+    table.add_column("IT CO2 p10-p90" if job.has_duration_estimate else "IT CO2 p10-p90 (kg/h)", justify="right")
+    table.add_column("Cost (USD)" if job.has_duration_estimate else "Cost (USD/h)", justify="right")
+    table.add_column("vs cheapest", justify="right")
+    table.add_column("Confidence", justify="right")
+    for row in result.regions:
+        cost = premium = "unknown"
+        if min_cost is not None:
+            cost = f"${row.expected_cost_usd:.2f}"
+            premium = f"+{(row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0:.0f}%"
+        table.add_row(
+            f"{row.cloud}/{row.cloud_region}",
+            f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unknown",
+            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unknown",
+            cost,
+            premium,
+            f"{row.mapping_confidence:.2f}",
+        )
+    Console().print(table)
+    typer.echo(forecast_window_line(result.forecast_window))
+    if min_cost is not None:
+        typer.echo(f"Prices: {result.price_source}")
+
+    hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
+    if hidden:
+        typer.echo(
+            f"  {hidden} region(s) hidden — too expensive vs cheapest.{premium_hint}"
+        )
+    return min_cost
 
 
 def run_advise(
@@ -63,43 +109,11 @@ def run_advise(
         typer.echo(json.dumps(result.model_dump(mode="json"), indent=2))
         return
 
-    costs = [row.expected_cost_usd for row in result.regions]
-    min_cost = None if None in costs else min(costs)
-    premium_pct = int(max_cost_premium * 100)
-    table = Table(title=(
-        "Greenest regions (cost unknown)" if min_cost is None
-        else f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})"
-    ))
-    table.add_column("Region", style="cyan")
-    table.add_column("IT CO2 mean (kg)" if job.has_duration_estimate else "IT CO2 (kg/h)", justify="right")
-    table.add_column("IT CO2 p10-p90" if job.has_duration_estimate else "IT CO2 p10-p90 (kg/h)", justify="right")
-    table.add_column("Cost (USD)" if job.has_duration_estimate else "Cost (USD/h)", justify="right")
-    table.add_column("vs cheapest", justify="right")
-    table.add_column("Confidence", justify="right")
-    for row in result.regions:
-        cost = premium = "unknown"
-        if min_cost is not None:
-            cost = f"${row.expected_cost_usd:.2f}"
-            premium = f"+{(row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0:.0f}%"
-        table.add_row(
-            f"{row.cloud}/{row.cloud_region}",
-            f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unknown",
-            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unknown",
-            cost,
-            premium,
-            f"{row.mapping_confidence:.2f}",
-        )
-    Console().print(table)
-    typer.echo(forecast_window_line(result.forecast_window))
-    if min_cost is not None:
-        typer.echo(f"Prices: {result.price_source}")
-
-    hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
-    if hidden:
-        typer.echo(
-            f"  {hidden} region(s) hidden — too expensive vs cheapest. Use --max-cost-premium to widen."
-        )
+    min_cost = print_ranking(
+        result, job, max_cost_premium, premium_hint=" Use --max-cost-premium to widen.",
+    )
     if explain:
+        premium_pct = int(max_cost_premium * 100)
         ceiling = (
             "not applied" if min_cost is None
             else f"${request.cost_ceiling_usd(min_cost):.2f} (+{premium_pct}% above cheapest)"
