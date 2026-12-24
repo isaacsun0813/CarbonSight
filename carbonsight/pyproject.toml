@@ -39,8 +39,6 @@ Changelog = "https://github.com/isaacsun0813/CarbonSight/blob/main/CHANGELOG.md"
 api = [
     "fastapi>=0.104",
     "uvicorn[standard]>=0.24",
-    "sqlalchemy>=2.0",
-    "asyncpg>=0.29",
 ]
 aws = [
     "boto3>=1.28",

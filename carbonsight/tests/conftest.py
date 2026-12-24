@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 
 
 def forecast_from(
@@ -22,6 +23,18 @@ def forecast_from(
 def flat_forecast(value: float, *, hours: float = 72) -> dict:
     """A constant forecast beginning now."""
     return forecast_from(lambda _: value, hours=hours)
+
+
+def down_and_up_registry() -> Registry:
+    """us-east-1 on grid DOWN, which fakes make fail, and eu-north-1 on grid UP."""
+    registry = Registry()
+    registry._regions = {
+        ("aws", code): CloudRegionEntry(
+            provider="aws", region_code=code, display_name=code, wt_regions=[(grid, 1.0)],
+        )
+        for code, grid in (("us-east-1", "DOWN"), ("eu-north-1", "UP"))
+    }
+    return registry
 
 
 def pytest_configure(config: pytest.Config) -> None:
