@@ -34,7 +34,7 @@ aws.sh
 # Local reference material (not for the public repo)
 nsdi24-wu-zhanghao.pdf
 *.pdf
-!/papers/*.pdf
+!/papers/skynomad-2026.pdf
 
 # local runs
 Makefile

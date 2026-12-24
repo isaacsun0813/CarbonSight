@@ -1,0 +1,34 @@
+# Changelog
+
+## Unreleased
+
+### Breaking changes
+
+- `advise --json` and `POST /v1/recommendations` return an object (`regions`, `excluded`, `forecast_window`, `price_source`) instead of a list. Unknown cost or carbon is `null`, not `0`.
+- `--checkpoint` is off by default and needs your own S3 bucket (`--checkpoint-bucket` or `CARBONSIGHT_CHECKPOINT_BUCKET`). CarbonSight no longer creates buckets or adds flags to your command.
+- A duration without a unit is rejected.
+- A GPU count that AWS does not sell, such as `A100:1`, is rejected.
+- `train` defaults to `T4:1` and leaves CPUs and memory to the instance.
+- `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
+
+### Added
+
+- `carbonsight setup` checks what you need and saves your WattTime login and preferences. `--check --json` and `--non-interactive` are for scripts and coding agents.
+- `carbonsight --version`.
+- A `launch` extra that installs SkyPilot and boto3: `pip install "carbonsight[launch]"`.
+- `run --resume RUN_ID` continues from an earlier run's checkpoints.
+- Live AWS on-demand and Spot prices when AWS credentials exist, with a dated copy of AWS's public price list otherwise. Every output names the source.
+- Durations can be combined, such as `1h30m`.
+- `mappings validate --strict`.
+
+### Changed
+
+- Regions are ranked on the average forecast over the whole job. Jobs longer than the forecast are extended from its last 24 hours and labeled.
+- Regions without carbon data are left out and reported instead of getting a default value. A rejected WattTime login, or no data at all, stops before launch.
+- A region whose WattTime mapping was never verified can no longer show `High` confidence.
+- A Spot run without a deadline is a SkyPilot managed job, so it restarts after an interruption.
+
+### Fixed
+
+- An installed package finds its region list outside a source checkout.
+- With `--checkpoint`, your whole `run` block runs, not only part of it.
