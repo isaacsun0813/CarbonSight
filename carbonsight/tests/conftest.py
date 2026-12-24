@@ -25,16 +25,21 @@ def flat_forecast(value: float, *, hours: float = 72) -> dict:
     return forecast_from(lambda _: value, hours=hours)
 
 
-def down_and_up_registry() -> Registry:
-    """us-east-1 on grid DOWN, which fakes make fail, and eu-north-1 on grid UP."""
+def grid_registry(grids: dict[str, str]) -> Registry:
+    """A registry of AWS regions, each on the one grid ``grids`` names."""
     registry = Registry()
     registry._regions = {
         ("aws", code): CloudRegionEntry(
             provider="aws", region_code=code, display_name=code, wt_regions=[(grid, 1.0)],
         )
-        for code, grid in (("us-east-1", "DOWN"), ("eu-north-1", "UP"))
+        for code, grid in grids.items()
     }
     return registry
+
+
+def down_and_up_registry() -> Registry:
+    """us-east-1 on grid DOWN, which fakes make fail, and eu-north-1 on grid UP."""
+    return grid_registry({"us-east-1": "DOWN", "eu-north-1": "UP"})
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -45,7 +50,8 @@ def pytest_configure(config: pytest.Config) -> None:
     os.environ["CARBONSIGHT_CONFIG"] = os.path.join(tempfile.mkdtemp(), "absent.toml")
     os.environ["HOME"] = os.environ["USERPROFILE"] = tempfile.mkdtemp()
     os.environ["PYTHON_DOTENV_DISABLED"] = "true"  # a developer's `.env` can hold a real login
-    for name in ("CARBONSIGHT_MAX_COST_PREMIUM", "CARBONSIGHT_USE_SPOT", "CARBONSIGHT_CHECKPOINT_BUCKET"):
+    for name in ("CARBONSIGHT_MAX_COST_PREMIUM", "CARBONSIGHT_USE_SPOT", "CARBONSIGHT_CHECKPOINT_BUCKET",
+                 "CARBONSIGHT_API_KEY", "CARBONSIGHT_API_URL", "CARBONSIGHT_API_KEYS"):
         os.environ.pop(name, None)
     for name in (
         "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
@@ -58,6 +64,21 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "integration: needs live credentials or external services (skipped in default CI)",
     )
+
+
+TEST_API_KEY = "cs_test-key"
+
+
+@pytest.fixture
+def api_client(monkeypatch):
+    """The API with one accepted key, sent by default."""
+    from carbonsight_api.auth import ApiKey, Authenticator, hash_key
+    from carbonsight_api.main import app
+    from fastapi.testclient import TestClient
+
+    key = ApiKey(hash=hash_key(TEST_API_KEY), owner="tests", created="2026-01-01")
+    monkeypatch.setitem(app.state._state, "auth", Authenticator([key]))  # State has no __dict__ entry
+    return TestClient(app, headers={"Authorization": f"Bearer {TEST_API_KEY}"})
 
 
 @pytest.fixture(scope="session")

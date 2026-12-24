@@ -23,6 +23,8 @@
 - Durations can be combined, such as `1h30m`.
 - `mappings validate --strict`.
 - `GET /v1/ready` on the API.
+- API keys: the API needs one for everything but `/health`, with per-key rate limits. `/docs` is off.
+- Without a WattTime login, `advise` and `run` can use a CarbonSight API key (`CARBONSIGHT_API_KEY`, `CARBONSIGHT_API_URL`). No public service exists yet.
 
 ### Changed
 

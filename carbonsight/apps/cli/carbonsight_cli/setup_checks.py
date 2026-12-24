@@ -13,6 +13,13 @@ from carbonsight_core.config import (
     config_path,
     env_value,
 )
+from carbonsight_core.hosted import (
+    HostedApi,
+    HostedAuthError,
+    HostedConfigError,
+    HostedError,
+    check_hosted,
+)
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient, WattTimeError
 
 LAUNCH_INSTALL = 'pip install "carbonsight[launch]"'
@@ -32,6 +39,12 @@ class Setting:
     key: str
     prompt: str
     secret: bool = False
+    needs: str = ""
+    """Ask only when this ``Config`` field is set."""
+    unless: str = ""
+    """Do not ask when this ``Config`` field is set."""
+    enough: bool = False
+    """An answer makes the check's later settings unnecessary."""
 
 
 class SetupCheck(Protocol):
@@ -55,6 +68,10 @@ class RankingsCheck:
     name = "rankings"
     required = True
     settings = (
+        Setting(
+            "api_key", "CarbonSight API key (Enter to use a WattTime login)",
+            secret=True, needs="api_url", unless="has_watttime_login", enough=True,
+        ),
         Setting("watttime_username", "WattTime username"),
         Setting("watttime_password", "WattTime password", secret=True),
     )
@@ -63,17 +80,39 @@ class RankingsCheck:
         fix = (
             "Get a WattTime account (https://watttime.org), then run `carbonsight setup`. Without prompts: "
             "set WATTTIME_PASSWORD and WATTTIME_USERNAME in the environment, or pipe the password to "
-            "`carbonsight setup --non-interactive --watttime-username NAME --watttime-password-stdin`."
+            "`carbonsight setup --non-interactive --watttime-username NAME --watttime-password-stdin`. "
+            "With a CarbonSight API key instead: set CARBONSIGHT_API_URL and pipe the key to "
+            "`carbonsight setup --non-interactive --api-key-stdin`."
         )
-        if not config.watttime_username or not config.watttime_password:
-            return CheckResult("missing", "No WattTime login.", fix)
+        # The same order as the commands: a WattTime login wins over a key.
+        if not config.has_watttime_login:
+            return self._check_key(config, fix)
         try:
             WattTimeClient(config).check_login()
         except WattTimeAuthError:
-            return _invalid("WattTime rejected the login.", fix, "watttime_username", "watttime_password")
+            return _invalid(
+                "WattTime rejected the login. It takes priority over an API key, so the login is what is wrong.",
+                "Run `carbonsight setup` and enter the right WattTime username and password, or remove "
+                "them to use an API key.",
+                "watttime_username", "watttime_password",
+            )
         except WattTimeError as err:
             return CheckResult("unverified", str(err), "Check the network, then run `carbonsight setup --check`.")
-        return CheckResult("ok", "WattTime login works.")
+        unused = " It takes priority, so the API key is not used or checked." if config.api_key else ""
+        return CheckResult("ok", f"WattTime login works.{unused}")
+
+    def _check_key(self, config: Config, fix: str) -> CheckResult:
+        if not config.api_key:
+            return CheckResult("missing", "No WattTime login or API key.", fix)
+        if not config.api_url:
+            return CheckResult("missing", "An API key is set, but no service URL (CARBONSIGHT_API_URL).", fix)
+        try:
+            check_hosted(HostedApi(config.api_url, config.api_key))
+        except (HostedAuthError, HostedConfigError) as err:
+            return CheckResult("invalid", str(err), fix)
+        except HostedError as err:
+            return CheckResult("unverified", str(err), "Try `carbonsight setup --check` again later.")
+        return CheckResult("ok", "API key works.")
 
 
 class AwsCheck:

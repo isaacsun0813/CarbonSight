@@ -17,6 +17,12 @@ printf '%s\n' "$WATTTIME_PASSWORD" | carbonsight setup --non-interactive \
   --watttime-username NAME --watttime-password-stdin
 ```
 
+With a CarbonSight API key instead of a WattTime login, set `CARBONSIGHT_API_URL` and run:
+
+```bash
+printf '%s\n' "$CARBONSIGHT_API_KEY" | carbonsight setup --non-interactive --api-key-stdin
+```
+
 Also accepted: `--checkpoint-bucket NAME`, `--max-cost-premium 0.35`, `--spot` or `--no-spot`, and `--json`.
 
 ## `setup` exit codes

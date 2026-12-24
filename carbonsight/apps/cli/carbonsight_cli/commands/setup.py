@@ -72,11 +72,17 @@ def _prompt_for_check(check: SetupCheck) -> CheckResult:
     for setting in check.settings:
         if result.status == "missing" and getattr(config, setting.key):
             continue
+        if setting.needs and not getattr(config, setting.needs):
+            continue
+        if setting.unless and getattr(config, setting.unless):
+            continue
         if _overridden(setting.key):
             continue
         answer = typer.prompt(setting.prompt, default="", show_default=False, hide_input=setting.secret)
         if answer:
             answers[setting.key] = answer
+            if setting.enough:
+                break
     if answers:
         save_config(answers)
         result = check.check(Config.from_env())
@@ -133,6 +139,9 @@ def setup_cmd(
     password_stdin: bool = typer.Option(
         False, "--watttime-password-stdin", help="Read the WattTime password from the first line of stdin.",
     ),
+    key_stdin: bool = typer.Option(
+        False, "--api-key-stdin", help="Read a CarbonSight API key from the first line of stdin.",
+    ),
     checkpoint_bucket: str | None = typer.Option(None, "--checkpoint-bucket", help="Your S3 bucket for checkpoints."),
     max_cost_premium: float | None = typer.Option(
         None, "--max-cost-premium", min=0.0, help="Default extra cost accepted for a greener region (0.2 = 20%%).",
@@ -150,9 +159,11 @@ def setup_cmd(
         "use_spot": spot,
     }
     updates = {key: value for key, value in values.items() if value is not None}
-    if check_only and (non_interactive or updates or password_stdin):
+    if check_only and (non_interactive or updates or password_stdin or key_stdin):
         raise typer.BadParameter("--check changes nothing, so it takes only --json.")
-    if not non_interactive and (updates or password_stdin):
+    if password_stdin and key_stdin:
+        raise typer.BadParameter("Only one value can be read from stdin.")
+    if not non_interactive and (updates or password_stdin or key_stdin):
         raise typer.BadParameter("Value flags need --non-interactive.")
     if json_out and not (check_only or non_interactive):
         raise typer.BadParameter("--json needs --check or --non-interactive.")
@@ -179,6 +190,11 @@ def setup_cmd(
                 if not password:
                     raise typer.BadParameter("No password on stdin.")
                 updates["watttime_password"] = password
+            if key_stdin:
+                key = sys.stdin.readline().strip()
+                if not key:
+                    raise typer.BadParameter("No API key on stdin.")
+                updates["api_key"] = key
             save_config(updates)
         if check_only or non_interactive:
             _report(json_out)

@@ -25,11 +25,12 @@ from carbonsight_core.config import Config, ConfigError
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
+from carbonsight_core.hosted import HostedApi, HostedError, HostedRankingService, NoForecasts
 from carbonsight_core.mapping.registry import DEFAULT_REGISTRY_PATH, Registry
-from carbonsight_core.models import ForecastWindow, JobSpec, RegionRanking
+from carbonsight_core.models import ExcludedRegion, ForecastWindow, JobSpec, RegionRanking
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.telemetry.nvidia_smi import sample_mean_gpu_utilization_from_nvidia_smi
-from carbonsight_core.watttime import WattTimeAuthError
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
 
 def parse_sky_accelerators(acc: Any) -> tuple[str, int | float]:
@@ -327,9 +328,38 @@ def load_config(*, live_pricing: bool, static_pricing: bool) -> Config:
 
 
 def require_watttime_login(config: Config) -> None:
-    if not config.watttime_username or not config.watttime_password:
+    if not config.has_watttime_login:
         typer.echo("Error: WattTime login is missing (WATTTIME_USERNAME, WATTTIME_PASSWORD). Run: carbonsight setup", err=True)
         raise typer.Exit(1)
+
+
+def uses_hosted_rankings(config: Config) -> bool:
+    """False with a WattTime login, True with a service key and URL; exit 1 with neither."""
+    if config.has_watttime_login:
+        return False
+    if config.api_key and config.api_url:
+        return True
+    typer.echo(
+        "Error: no way to get carbon data. Set a WattTime login (WATTTIME_USERNAME, WATTTIME_PASSWORD) "
+        "or a service key (CARBONSIGHT_API_KEY, CARBONSIGHT_API_URL). Run: carbonsight setup",
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
+def build_ranking_service(
+    config: Config, registry: Registry, **checkers: Any,
+) -> tuple[AwsRegionRankingService, WattTimeClient | NoForecasts]:
+    """The ranking service and its forecast source, for whichever login is set."""
+    if not uses_hosted_rankings(config):
+        watt_time = WattTimeClient(config)
+        return AwsRegionRankingService(registry, watt_time, **checkers), watt_time
+    try:
+        api = HostedApi(config.api_url, config.api_key)
+    except HostedError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from None
+    return HostedRankingService(registry, api, **checkers), NoForecasts()
 
 
 def resolve_preferences(
@@ -365,21 +395,26 @@ def load_prices(
     return prices
 
 
+def _echo_skipped(excluded: list[ExcludedRegion]) -> None:
+    for skipped in excluded:
+        if skipped.rule != "cost_ceiling":
+            typer.echo(f"  Skipping {skipped.region}: {skipped.reason}", err=True)
+
+
 def rank_or_exit(
     service: AwsRegionRankingService, job: JobSpec, request: RankingRequest, *, use_spot: bool,
 ) -> RegionRanking:
-    """Rank regions, printing skips to stderr; exit 1 on a rejected login or no carbon data."""
+    """Rank regions, printing skips to stderr; exit 1 on a rejected login, no carbon data or a service error."""
     try:
         ranking = service.rank(job, request, use_spot=use_spot)
-    except (WattTimeAuthError, NoCarbonDataError) as err:
+    except (WattTimeAuthError, NoCarbonDataError, HostedError) as err:
+        _echo_skipped(getattr(err, "excluded", []))
         typer.echo(f"Error: {err}", err=True)
         raise typer.Exit(1) from err
     reason = next((r.cost_missing_reason for r in ranking.regions if r.cost_missing_reason), None)
     if reason:
         typer.echo(f"Cost unknown: {reason}. The cost ceiling was not applied.", err=True)
-    for skipped in ranking.excluded:
-        if skipped.rule != "cost_ceiling":
-            typer.echo(f"  Skipping {skipped.region}: {skipped.reason}", err=True)
+    _echo_skipped(ranking.excluded)
     return ranking
 
 

@@ -35,10 +35,16 @@ JOB_YAML = {
 class FakeConfig:
     watttime_username: str = "user"
     watttime_password: str = "pass"
+    api_key: str = ""
+    api_url: str = ""
     live_aws_pricing: bool = False
     checkpoint_bucket: str | None = "my-ckpts"
     max_cost_premium: float = 0.20
     use_spot: bool | None = None
+
+    @property
+    def has_watttime_login(self) -> bool:
+        return bool(self.watttime_username and self.watttime_password)
 
 
 def _runs(yaml_path: Path):
@@ -113,7 +119,7 @@ def harness(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig())
     )
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=lambda *a, **k: {}))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=lambda *a, **k: {}))
     def collect(self, job, **kwargs):
         rows = _runs(yaml_path)
         if rows:
@@ -187,7 +193,7 @@ def test_persisted_plan_requires_forecast_carbon(harness, monkeypatch, capsys, f
         return flat_forecast(100)
 
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
     _run(yaml_path, use_spot=False)
 
     [run] = _runs(yaml_path)
@@ -218,7 +224,7 @@ def test_launch_refuses_without_carbon_data(harness, monkeypatch, capsys, case):
         raise WattTimeError("forecast timed out")
 
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
     with pytest.raises(typer.Exit) as excinfo:
         _run(yaml_path, use_spot=False, **overrides)
 
@@ -373,7 +379,7 @@ def test_validation_exits(harness, overrides) -> None:
 
 def test_bad_max_delay_exits_before_any_watttime_call(harness, monkeypatch, capsys) -> None:
     yaml_path, _calls = harness
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: pytest.fail("WattTime was used"))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: pytest.fail("WattTime was used"))
     with pytest.raises(typer.Exit) as excinfo:
         _run(yaml_path, max_delay="bogus")
     assert excinfo.value.exit_code == 1
@@ -773,7 +779,7 @@ def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch
     forecast = points(t0, deadline, 100)
     inputs = [RegionPlanInput(r, [(g, 1)], forecast) for r, g in regions.items()]
     monkeypatch.setattr(run_mod, "load_registry", load_registry)
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda cfg: SimpleNamespace(
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda cfg: SimpleNamespace(
         get_forecast=get_forecast, get_historical=get_historical,
     ))
     monkeypatch.setattr(run_mod, "JobCarbonEstimator", JobCarbonEstimator)
@@ -851,7 +857,7 @@ def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
             ],
         }
 
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda cfg: SimpleNamespace(get_forecast=fetch))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda cfg: SimpleNamespace(get_forecast=fetch))
     monkeypatch.setattr(run_mod.SkyRunner, "job", lambda *a: run_mod.SkyJobObservation(
         run_mod.SkyStatus.SUCCEEDED, start, end,
     ))
@@ -933,7 +939,7 @@ def test_deadline_plan_requires_forecast_coverage_from_every_grid(harness, monke
         }
 
     monkeypatch.setattr(run_mod, "load_registry", lambda path: registry)
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
     monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *args: None)
     _run(yaml_path, use_spot=False, finish_by=start + timedelta(hours=2, minutes=45), sleep=lambda _: None)
 
@@ -953,9 +959,9 @@ def test_advise_refuses_without_carbon_data(harness, monkeypatch, error):
     def forecast(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(advise_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
+    monkeypatch.setattr(job_setup.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
 
-    monkeypatch.setattr(advise_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
     result = CliRunner().invoke(app, ["advise", "--yaml", str(yaml_path), "--json"])
     assert result.exit_code == 1
     assert result.stdout == ""
@@ -1138,7 +1144,7 @@ def test_bad_checkpoint_settings_stop_before_any_call(harness, monkeypatch, caps
     if mounts:
         yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "file_mounts": mounts}))
     monkeypatch.setattr(job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig(checkpoint_bucket=None)))
-    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: pytest.fail("WattTime was reached"))
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: pytest.fail("WattTime was reached"))
 
     with pytest.raises(typer.Exit) as exc:
         _run(yaml_path, **overrides)

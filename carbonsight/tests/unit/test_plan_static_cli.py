@@ -45,6 +45,7 @@ def _stub_external_inputs(monkeypatch, tmp_path: Path, *, with_regions: bool = T
         "from_env",
         lambda: SimpleNamespace(
             watttime_username="user",
+            has_watttime_login=True,
             watttime_password="password",
             live_aws_pricing=False,
             max_cost_premium=0.20,

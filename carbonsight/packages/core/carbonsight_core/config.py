@@ -11,11 +11,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_PATH_ENV = "CARBONSIGHT_CONFIG"
+DEFAULT_API_URL = ""  # no hosted service has an address yet
 
 # The settings the config file can hold: key -> (environment variable, type).
 FILE_SETTINGS: dict[str, tuple[str, type]] = {
     "watttime_username": ("WATTTIME_USERNAME", str),
     "watttime_password": ("WATTTIME_PASSWORD", str),
+    "api_key": ("CARBONSIGHT_API_KEY", str),
+    "api_url": ("CARBONSIGHT_API_URL", str),
     "checkpoint_bucket": ("CARBONSIGHT_CHECKPOINT_BUCKET", str),
     "max_cost_premium": ("CARBONSIGHT_MAX_COST_PREMIUM", float),
     "use_spot": ("CARBONSIGHT_USE_SPOT", bool),
@@ -155,6 +158,8 @@ class Config:
 
     watttime_username: str = ""
     watttime_password: str = field(default="", repr=False)
+    api_key: str = field(default="", repr=False)
+    api_url: str = DEFAULT_API_URL
     carbon_provider: str = "watttime"
     use_demo_account: bool = False
     log_level: str = "INFO"
@@ -169,6 +174,11 @@ class Config:
     use_spot: bool | None = None
     """``None`` means each command's own default."""
 
+    @property
+    def has_watttime_login(self) -> bool:
+        """A WattTime login takes priority over an API key."""
+        return bool(self.watttime_username and self.watttime_password)
+
     @classmethod
     def from_env(cls) -> "Config":
         def str_to_bool(s: str) -> bool:
@@ -176,6 +186,7 @@ class Config:
 
         settings = _file_settings()  # first: it loads `.env`
         settings["checkpoint_bucket"] = settings.get("checkpoint_bucket") or None
+        settings["api_url"] = settings.get("api_url") or DEFAULT_API_URL
         return cls(
             **settings,
             carbon_provider=env_value("CARBON_PROVIDER", "watttime"),

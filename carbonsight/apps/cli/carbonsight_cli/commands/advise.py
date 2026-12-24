@@ -5,12 +5,11 @@ from pathlib import Path
 
 import typer
 from carbonsight_core.heuristics.base import RankingRequest
-from carbonsight_core.region_ranking import AwsRegionRankingService
-from carbonsight_core.watttime import WattTimeClient
 from rich.console import Console
 from rich.table import Table
 
 from carbonsight_cli.commands.job_setup import (
+    build_ranking_service,
     ensure_job_inputs,
     forecast_window_line,
     load_config,
@@ -18,9 +17,9 @@ from carbonsight_cli.commands.job_setup import (
     load_prices,
     load_registry,
     rank_or_exit,
-    require_watttime_login,
     resolve_preferences,
     resolve_registry_file,
+    uses_hosted_rankings,
 )
 
 
@@ -45,14 +44,13 @@ def run_advise(
     reg = load_registry(resolve_registry_file(registry_path))
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
-    require_watttime_login(config)
+    uses_hosted_rankings(config)  # exits now, before any AWS call, without a login or key
     max_cost_premium, use_spot = resolve_preferences(
         config, max_cost_premium, use_spot, default_spot=default_spot,
     )
 
-    watt_time = WattTimeClient(config)
-    ranking = AwsRegionRankingService(
-        reg, watt_time, prices=load_prices(config, job, reg, use_spot=use_spot),
+    ranking, _ = build_ranking_service(
+        config, reg, prices=load_prices(config, job, reg, use_spot=use_spot),
     )
 
     request = RankingRequest(max_cost_premium=max_cost_premium)
