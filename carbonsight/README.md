@@ -32,7 +32,7 @@ It checks what you need, asks only for what is missing, and saves the answers. I
 
 | Check | Needed for |
 |-------|------------|
-| `rankings`: your own [WattTime](https://www.watttime.org/) login | Everything (required) |
+| `rankings`: your own [WattTime](https://www.watttime.org/) login, or a CarbonSight API key | Everything (required) |
 | `aws`: AWS credentials, in AWS's own files | Launching |
 | `skypilot`: the `sky` command (`pip install "carbonsight[launch]"`) | Launching |
 | `checkpoint_bucket`: your own S3 bucket | `--checkpoint` |
@@ -40,6 +40,14 @@ It checks what you need, asks only for what is missing, and saves the answers. I
 It then offers two defaults, the extra cost you accept for a greener region and Spot or on-demand. Press Enter to keep the current one.
 
 The answers go to `~/.carbonsight/config.toml` (or `CARBONSIGHT_CONFIG`), which only your user can read. The WattTime password is stored there as plain text, and comments you add to the file are not kept. A command flag beats an environment variable, which beats the file; a blank variable counts as not set. You can also skip `setup` and copy [`.env.example`](.env.example) to `.env`, or export `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`.
+
+### Where rankings come from
+
+With a WattTime login set, `advise` and `run` compute rankings on your machine; this always wins. Without one, a CarbonSight API key (`CARBONSIGHT_API_KEY`) and service URL (`CARBONSIGHT_API_URL`, `https` except for localhost) make them ask the hosted service. No public service exists yet.
+
+A hosted request sends the GPU type and count, instance type, node count, CPUs, memory, GPU utilization and power limit, duration, Spot choice, cost premium, carbon budget, and the regions that passed your own AWS checks (and a pinned one). It does not send your YAML, job name or commands.
+
+In hosted mode `--finish-by` and `--max-delay` are not available, baseline and post-run carbon show as unavailable, and a job under one hour is estimated as one hour and scaled down. `plan-static` and `mappings` need a WattTime login.
 
 For scripts and coding agents, `carbonsight setup --check --json` reports without changing anything and `--non-interactive` never prompts. See the [agent guide](apps/cli/carbonsight_cli/AGENT_GUIDE.md).
 
@@ -209,7 +217,7 @@ DataLoader(data, num_workers=4, worker_init_fn=ignore_stop)
 
 ## API (optional, experimental)
 
-The API may change, has no login and must not be exposed to the internet.
+The API may change and must not be exposed to the internet. Everything except `/health` needs `Authorization: Bearer <key>`; see the [runbook](../docs/HOSTED_RUNBOOK.md) to create one.
 
 ```bash
 pip install -e ".[api]"
@@ -219,9 +227,10 @@ uvicorn carbonsight_api.main:app --reload
 - `GET /health` — the process is up
 - `GET /v1/ready` — `503` when the WattTime login is missing; it does not check that the login works
 - `GET /v1/regions` — regions and their mapping confidence
-- `POST /v1/recommendations` — GPU, size, duration and cost premium (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
+- `GET /v1/openapi.json` — the request and response schema; the `/docs` pages are off
+- `POST /v1/recommendations` — GPU, size, duration and cost premium, returning the same object as `advise --json`; `503` for missing or rejected WattTime credentials, or no carbon data
 
-Unknown fields and out-of-range values get `422`. Errors are `{"detail": "<one line>"}`.
+A bad or missing key gets `401`, too many requests `429`, unknown fields and out-of-range values `422`. Errors are `{"detail": "<one line>"}`.
 
 Validate mappings (CI-friendly without creds):
 

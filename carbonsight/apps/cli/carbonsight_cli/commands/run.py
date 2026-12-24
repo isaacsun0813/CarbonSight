@@ -43,6 +43,7 @@ from carbonsight_core.estimator.carbon_model import (
     observed_duration_hours,
 )
 from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.hosted import NoForecasts
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.planning import (
@@ -73,6 +74,7 @@ from carbonsight_core.tracking import RunLedger
 from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTimeError
 
 from carbonsight_cli.commands.job_setup import (
+    build_ranking_service,
     carbonsight_block_from_task,
     ensure_job_inputs,
     forecast_window_line,
@@ -83,13 +85,13 @@ from carbonsight_cli.commands.job_setup import (
     parse_duration_hours,
     parse_finish_by,
     rank_or_exit,
-    require_watttime_login,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
     resolve_preferences,
     resolve_registry_file,
     strip_carbonsight_only_yaml_keys,
+    uses_hosted_rankings,
 )
 
 MAX_ORDINARY_SPOT_REGIONS = 5
@@ -1177,7 +1179,7 @@ class _LaunchContext:
     db_path: Path
     job: JobSpec
     config: Config
-    watt_time: WattTimeClient
+    watt_time: WattTimeClient | NoForecasts
     registry: Registry
     ranking: AwsRegionRankingService
     explicit_region: str | None
@@ -1353,18 +1355,22 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
             "Warning: no --checkpoint. If AWS reclaims the Spot machine, the job restarts from the beginning.",
             err=True,
         )
-    require_watttime_login(config)
+    if uses_hosted_rankings(config) and (effective_finish_by is not None or max_delay_hours > 0):
+        typer.echo(
+            "Error: --finish-by and --max-delay need raw forecasts, so they need your own WattTime login.",
+            err=True,
+        )
+        raise typer.Exit(1)
     if not options.skip_preflight and not HAS_BOTO:
         typer.echo('Warning: AWS quota and region checks skipped: install "carbonsight[launch]".', err=True)
 
-    watt_time = WattTimeClient(config)
     quota_checker = QuotaChecker() if not options.skip_preflight else None
     availability_checker = InstanceAvailabilityChecker(config) if not options.skip_preflight else None
     prices = load_prices(config, job, reg, use_spot=options.use_spot)
     enabled_regions_provider = EnabledRegionsProvider(config) if not options.skip_preflight else None
-    ranking = AwsRegionRankingService(
+    ranking, watt_time = build_ranking_service(
+        config,
         reg,
-        watt_time,
         quota_checker=quota_checker,
         availability_checker=availability_checker,
         enabled_regions_provider=enabled_regions_provider,

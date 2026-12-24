@@ -296,7 +296,7 @@ Implementation: `carbonsight/packages/core/carbonsight_core/checkpoint.py` (core
 - **`train`** — convenience wrapper: script path → temp YAML → advise or run (see above).
 - **`mappings validate`** — hits WattTime `region_from_loc` per site, builds mixture-aware `wt_regions`, compares to stored registry; reports **mapping confidence**; `--json` for scripts; **exit 1 on drift** (exit 0 if creds missing). `--strict` is the release check: it also fails on skipped, unchecked or unverified regions. Recency is derived from `last_verified_at` (`heuristics/mapping_recency.py`), an unverified region is never labeled High, and no shipped mapping is verified yet. Core: `mapping/validate.py`.
 - **`mappings refresh`** — re-resolves WattTime grid codes from site coordinates and updates `wt_regions` in the registry JSON; **dry-run by default**; `--write` persists (use `--out` to avoid overwriting bundled seed).
-- **API** (experimental) — `POST /v1/recommendations` uses the same ranking service as `advise`; `/v1/regions` lists the registry and `/v1/ready` reports whether a login is set.
+- **API** (experimental) — `POST /v1/recommendations` uses the same ranking service as `advise`; `/v1/regions` lists the registry and `/v1/ready` reports whether a login is set. Everything but `/health` needs an API key (`carbonsight_api/auth.py`). `carbonsight_core/hosted.py` is the CLI's client for it, used when there is a key and no WattTime login.
 
 ---
 

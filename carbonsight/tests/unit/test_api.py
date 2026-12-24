@@ -13,10 +13,10 @@ from fastapi.testclient import TestClient
 
 
 @pytest.fixture
-def client(monkeypatch) -> TestClient:
+def client(monkeypatch, api_client) -> TestClient:
     monkeypatch.setitem(app.dependency_overrides, get_registry, down_and_up_registry)
     _set_login(monkeypatch, "user")
-    return TestClient(app)
+    return api_client
 
 
 def _set_login(monkeypatch, value: str) -> None:
@@ -109,7 +109,7 @@ def test_an_empty_ranking_is_an_error(client, monkeypatch):
 
 def test_an_unexpected_error_has_the_same_shape(client, monkeypatch):
     monkeypatch.setitem(app.dependency_overrides, get_registry, lambda: 1 / 0)
-    response = TestClient(app, raise_server_exceptions=False).get("/v1/regions")
+    response = TestClient(app, raise_server_exceptions=False, headers=client.headers).get("/v1/regions")
     assert (response.status_code, response.json()) == (500, {"detail": "Internal server error."})
 
 

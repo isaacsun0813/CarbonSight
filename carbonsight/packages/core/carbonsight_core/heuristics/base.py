@@ -11,6 +11,8 @@ class RankingRequest:
     max_cost_premium: float = 0.20
     region_pin: str | None = None
     carbon_budget_kg: float | None = None
+    regions: frozenset[str] | None = None
+    """Rank only these region codes; ``None`` means every region."""
 
     def cost_ceiling_usd(self, cheapest_usd: float) -> float:
         return cheapest_usd * (1 + self.max_cost_premium)

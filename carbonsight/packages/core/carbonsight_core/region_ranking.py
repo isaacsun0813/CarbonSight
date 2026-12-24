@@ -100,6 +100,7 @@ class AwsRegionRankingService:
             job,
             use_spot=use_spot,
             region_pin=request.region_pin,
+            regions=request.regions,
             start=start,
             on_region_skip=lambda region, reason: excluded.append(
                 ExcludedRegion(region=region, rule="preflight", reason=reason)
@@ -129,6 +130,7 @@ class AwsRegionRankingService:
         *,
         use_spot: bool = False,
         region_pin: str | None = None,
+        regions: frozenset[str] | None = None,
         on_region_skip: Callable[[str, str], None] | None = None,
         start: datetime | None = None,
     ) -> list[EstimateResult]:
@@ -139,7 +141,9 @@ class AwsRegionRankingService:
         """
         estimates: list[EstimateResult] = []
         energy_samples_mwh: list[float] | None = None
-        for entry in self._candidates(job, use_spot, region_pin, on_region_skip, require_mapping=True):
+        for entry in self._candidates(
+            job, use_spot, region_pin, on_region_skip, require_mapping=True, regions=regions,
+        ):
             if energy_samples_mwh is None:
                 energy_samples_mwh = self._estimator.sample_energy_mwh(job)
             estimates.append(
@@ -207,15 +211,18 @@ class AwsRegionRankingService:
         on_region_skip: Callable[[str, str], None] | None = None,
         *,
         require_mapping: bool = False,
+        regions: frozenset[str] | None = None,
     ) -> Iterator[CloudRegionEntry]:
         enabled_regions = (
             self._enabled_regions_provider.enabled_region_codes()
             if self._enabled_regions_provider is not None else None
         )
-        pinned_codes = frozenset({region_pin}) if region_pin else None
+        allowed = frozenset({region_pin}) if region_pin else regions
+        if region_pin and regions is not None:
+            allowed &= regions
         quota_vcpus = aws_job_quota_vcpus(job)
         for entry in self._registry.all_regions():
-            if not is_plannable_aws_region(entry, pinned_codes, require_mapping=require_mapping):
+            if not is_plannable_aws_region(entry, allowed, require_mapping=require_mapping):
                 continue
             reason = self._region_skip_reason(entry, job, use_spot, enabled_regions, quota_vcpus)
             if reason is None:

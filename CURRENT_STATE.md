@@ -121,16 +121,17 @@ Relevant code:
 
 ## Optional API (FastAPI, experimental)
 
-The API mirrors the CLI “advise” flow. It may change, has no login and must not be exposed to the internet.
+The API mirrors the CLI “advise” flow. It may change and must not be exposed to the internet. Everything except `/health` needs an API key, with per-key and per-address limits held in memory. Without a WattTime login, the CLI can rank through it with `CARBONSIGHT_API_KEY` and `CARBONSIGHT_API_URL`; no public service exists.
 
 - **Start**:
   - `uvicorn carbonsight_api.main:app --reload`
 - **Endpoints**:
   - `GET /health`
+  - `GET /v1/openapi.json`: the schema (the `/docs` pages are off)
   - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for missing or rejected WattTime credentials, or no carbon data)
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
   - `GET /v1/ready`: `503` when WattTime credentials are missing; makes no WattTime call
-  - Errors are `{"detail": "<one line>"}`; unknown fields and out-of-range values get `422`
+  - Errors are `{"detail": "<one line>"}`; `401` bad key, `429` rate limit; unknown fields and out-of-range values get `422`
 
 Relevant code:
 

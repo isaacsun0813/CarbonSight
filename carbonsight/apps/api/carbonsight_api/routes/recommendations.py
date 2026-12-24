@@ -1,5 +1,7 @@
 """POST /v1/recommendations -> ranked list (same rules as CLI advise)."""
 
+from typing import Annotated
+
 from carbonsight_core.cloud.aws.gpu_catalog import require_aws_shape
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
@@ -15,12 +17,14 @@ from carbonsight_api.deps import get_registry, require_watttime_config
 
 router = APIRouter()
 
+# Error messages repeat these values, so they must not be able to break their one line.
+_Code = Annotated[str, Field(max_length=40, pattern=r"^[\w .-]+$")]
+
 
 class RecommendationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    # Error messages repeat this value, so it must not be able to break their one line.
-    gpu_type: str = Field("T4", max_length=40, pattern=r"^[\w .-]+$")
+    gpu_type: _Code = "T4"
     gpu_count: int = Field(1, gt=0, le=64)
     duration_hours: float = Field(1.0, gt=0, le=720)
     gpu_power_limit_w: float | None = Field(None, gt=0, le=2000)
@@ -33,6 +37,14 @@ class RecommendationRequest(BaseModel):
     max_cost_premium: float = Field(
         0.20, ge=0, le=10,
         description="Max fractional cost above cheapest region (0.2 = 20%%); same as CLI --max-cost-premium.",
+    )
+    use_spot: bool = False
+    num_nodes: int = Field(1, ge=1, le=1000)
+    instance_type: _Code | None = None
+    region_pin: _Code | None = None
+    carbon_budget_kg: float | None = Field(None, ge=0, le=1e9)
+    regions: list[_Code] | None = Field(
+        None, max_length=50, description="Rank only these regions, such as those you can launch in.",
     )
 
 
@@ -49,6 +61,8 @@ def post_recommendations(
         cpu_count=req.cpu_count,
         mem_gib=req.mem_gib,
         gpu_utilization=req.gpu_utilization,
+        num_nodes=req.num_nodes,
+        instance_type=req.instance_type,
     )
     try:
         require_aws_shape(job)
@@ -58,7 +72,13 @@ def post_recommendations(
     watt_time = WattTimeClient(require_watttime_config())
     ranking = AwsRegionRankingService(reg, watt_time)
     try:
-        result = ranking.rank(job, RankingRequest(max_cost_premium=req.max_cost_premium))
+        request = RankingRequest(
+            max_cost_premium=req.max_cost_premium,
+            region_pin=req.region_pin,
+            carbon_budget_kg=req.carbon_budget_kg,
+            regions=None if req.regions is None else frozenset(req.regions),
+        )
+        result = ranking.rank(job, request, use_spot=req.use_spot)
     except (WattTimeAuthError, NoCarbonDataError) as err:
         raise HTTPException(status_code=503, detail=str(err)) from err
     if not result.regions:

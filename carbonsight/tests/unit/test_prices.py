@@ -282,7 +282,7 @@ def test_baseline_keeps_a_cheaper_region_that_has_no_spot_quote() -> None:
 def test_advise_never_prices_an_unmodeled_job_at_zero(tmp_path, monkeypatch, resources, reason):
     watt_time = MagicMock()
     watt_time.get_forecast.return_value = flat_forecast(100)
-    monkeypatch.setattr(advise, "WattTimeClient", lambda config: watt_time)
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: watt_time)
     monkeypatch.setattr(advise, "load_registry", lambda path: _registry(*REGIONS))
     monkeypatch.setenv("WATTTIME_USERNAME", "stub")
     monkeypatch.setenv("WATTTIME_PASSWORD", "stub")
