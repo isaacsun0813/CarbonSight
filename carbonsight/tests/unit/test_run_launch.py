@@ -355,6 +355,15 @@ def test_validation_exits(harness, overrides) -> None:
     assert excinfo.value.exit_code == 1
 
 
+def test_bad_max_delay_exits_before_any_watttime_call(harness, monkeypatch, capsys) -> None:
+    yaml_path, _calls = harness
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: pytest.fail("WattTime was used"))
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(yaml_path, max_delay="bogus")
+    assert excinfo.value.exit_code == 1
+    assert "Invalid duration 'bogus'" in capsys.readouterr().err
+
+
 def test_missing_yaml_exits(tmp_path: Path) -> None:
     with pytest.raises(typer.Exit) as excinfo:
         run_mod.run_launch(

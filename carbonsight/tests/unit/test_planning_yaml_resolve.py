@@ -4,8 +4,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import typer
 import yaml
 from carbonsight_cli.commands.job_setup import (
+    parse_duration_hours,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
@@ -89,6 +91,36 @@ def test_invalid_duration_is_rejected(tmp_path: Path, duration: str) -> None:
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(ValueError):
         job_spec_from_sky_yaml(path)
+
+
+@pytest.mark.parametrize(("raw", "hours"), [
+    ("1h30m", 1.5), ("1d", 24), ("45s", 0.0125), ("1d2h", 26), ("1.5h", 1.5),
+    ("30m", 0.5), ("1H 30M", 1.5), ("0h", 0),
+])
+def test_durations_are_parsed(raw: str, hours: float) -> None:
+    assert parse_duration_hours(raw) == pytest.approx(hours)
+
+
+@pytest.mark.parametrize(
+    "raw", [2, "2", "-1h", "h", "", "inf", "nan", "1h30", "30m1h", "1h1h", "5min"],
+)
+def test_malformed_durations_name_the_value(raw: object) -> None:
+    with pytest.raises(ValueError, match=f"Invalid duration '{raw}'"):
+        parse_duration_hours(raw)
+
+
+def test_zero_job_duration_exits_with_one_line(tmp_path: Path, capsys) -> None:
+    from carbonsight_cli.commands.job_setup import load_job_spec
+
+    path = _write_yaml(tmp_path, {})
+    data = yaml.safe_load(path.read_text())
+    data["duration"] = "0h"
+    path.write_text(yaml.safe_dump(data))
+    with pytest.raises(typer.Exit) as excinfo:
+        load_job_spec(path, gpu_util=None, nvidia_smi=False)
+    assert excinfo.value.exit_code == 1
+    [line] = capsys.readouterr().err.strip().splitlines()
+    assert "Invalid duration '0h'" in line
 
 
 def test_train_yaml_omits_unknown_duration(tmp_path: Path) -> None:
