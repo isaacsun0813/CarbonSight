@@ -90,8 +90,8 @@ def _mem_power(job: JobSpec) -> float:
 
 
 def power_it_w(job: JobSpec, u_gpu: float = DEFAULT_GPU_UTIL, u_cpu: float = DEFAULT_CPU_UTIL) -> float:
-    """P_IT = P_base + P_gpu + P_cpu + P_mem + P_net."""
-    return (
+    """P_IT = (P_base + P_gpu + P_cpu + P_mem + P_net) for each of the job's nodes."""
+    return job.num_nodes * (
         P_BASE_W
         + _gpu_power(job, u_gpu)
         + _cpu_power(job, u_cpu)

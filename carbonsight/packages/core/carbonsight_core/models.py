@@ -57,7 +57,8 @@ class EstimateResult(BaseModel):
     watttime_regions: list[tuple[str, float]] = Field(
         ..., description="(region_code, weight); weights sum to 1.0"
     )
-    expected_cost_usd: float = 0.0
+    expected_cost_usd: float | None = None
+    cost_missing_reason: str | None = None
     expected_co2_kg_mean: float | None = Field(
         None, description="Mean IT operational CO2 estimate; facility overhead excluded",
     )
@@ -99,6 +100,9 @@ class RegionRanking(BaseModel):
     regions: list[EstimateResult]
     excluded: list[ExcludedRegion]
     forecast_window: ForecastWindow
+    price_source: str | None = Field(
+        ..., description="Where the costs came from, and their date; null when cost is unknown",
+    )
 
 
 class ActualRunResult(BaseModel):

@@ -1,98 +1,110 @@
-"""SkyPilot GPU label → representative EC2 instance type for AWS APIs."""
+"""The GPU instances AWS sells, read from the packaged price file."""
 
+import json
 from dataclasses import dataclass
+from math import ceil
+from pathlib import Path
 
 from carbonsight_core.models import JobSpec
+
+# Rebuilt by scripts/refresh_aws_prices.py.
+GPU_PRICE_FILE: dict = json.loads(Path(__file__).with_name("gpu_prices.json").read_text())
 
 
 @dataclass(frozen=True, slots=True)
 class AwsGpuInstanceSpec:
-    """Representative EC2 instance for a JobSpec.gpu_type."""
-
     instance_type: str
+    gpu: str
     gpus_per_instance: int
-    vcpus: int = 0
-    memory_gib: int = 0
+    vcpus: int
+    memory_gib: float
 
 
-_AWS_GPU_CATALOG: dict[str, AwsGpuInstanceSpec] = {
-    "A100": AwsGpuInstanceSpec(instance_type="p4d.24xlarge", gpus_per_instance=8, vcpus=96, memory_gib=1152),
-    "H100": AwsGpuInstanceSpec(instance_type="p5.48xlarge", gpus_per_instance=8, vcpus=192, memory_gib=2048),
-    "V100": AwsGpuInstanceSpec(instance_type="p3.16xlarge", gpus_per_instance=8, vcpus=64, memory_gib=488),
-    "T4": AwsGpuInstanceSpec(instance_type="g4dn.xlarge", gpus_per_instance=1, vcpus=4, memory_gib=16),
-    "A10G": AwsGpuInstanceSpec(instance_type="g5.xlarge", gpus_per_instance=1, vcpus=4, memory_gib=16),
+_INSTANCES: dict[str, AwsGpuInstanceSpec] = {
+    name: AwsGpuInstanceSpec(name, row["gpu"], row["gpus"], row["vcpus"], row["memory_gib"])
+    for name, row in GPU_PRICE_FILE["instances"].items()
 }
 
 
-_V100_SMALLER_INSTANCES = (
-    AwsGpuInstanceSpec("p3.2xlarge", gpus_per_instance=1, vcpus=8, memory_gib=61),
-    AwsGpuInstanceSpec("p3.8xlarge", gpus_per_instance=4, vcpus=32, memory_gib=244),
-)
+def _region_count(spec: AwsGpuInstanceSpec) -> int:
+    return len(GPU_PRICE_FILE["instances"][spec.instance_type]["usd_per_hour"])
 
 
-def _normalize_gpu_type(gpu_type: str) -> str:
-    return gpu_type.strip().upper().split(":")[0].split("-")[0]
+def aws_instance_for_job(job: JobSpec) -> AwsGpuInstanceSpec | None:
+    """The smallest instance with the job's GPU count that meets its CPU, memory and pin."""
+    if not job.gpu_count:
+        return None
+    gpu, count = job.gpu_type.upper(), ceil(job.gpu_count)
+    matches = [
+        spec for spec in _INSTANCES.values()
+        if spec.gpu == gpu
+        and spec.gpus_per_instance == count
+        and spec.vcpus >= (job.cpu_count or 0)
+        and spec.memory_gib >= (job.mem_gib or 0)
+        and job.instance_type in (None, spec.instance_type)
+    ]
+    return min(
+        matches,
+        key=lambda s: (s.vcpus, s.memory_gib, -_region_count(s), s.instance_type),
+        default=None,
+    )
 
 
-def aws_gpu_instance_spec(gpu_type: str) -> AwsGpuInstanceSpec | None:
-    """Return full EC2 spec for a GPU label, or None if unknown."""
-    return _AWS_GPU_CATALOG.get(_normalize_gpu_type(gpu_type))
+def require_aws_shape(job: JobSpec) -> None:
+    """Raise ValueError for a GPU request that no AWS instance matches."""
+    if not job.gpu_count or aws_instance_for_job(job) is not None:
+        return
+    gpu, count = job.gpu_type.upper(), ceil(job.gpu_count)
+    specs = [spec for spec in _INSTANCES.values() if spec.gpu == gpu]
+    if not specs:
+        supported = ", ".join(sorted({spec.gpu for spec in _INSTANCES.values()}))
+        raise ValueError(f"AWS does not sell {job.gpu_type} instances here. Supported GPUs: {supported}.")
+    counts = sorted({spec.gpus_per_instance for spec in specs})
+    if count not in counts:
+        nearest = next((n for n in counts if n > count), counts[-1])
+        names = ", ".join(sorted(s.instance_type for s in specs if s.gpus_per_instance == nearest))
+        single = ", ".join(sorted({s.gpu for s in _INSTANCES.values() if s.gpus_per_instance == 1}))
+        raise ValueError(
+            f"AWS does not sell {gpu}:{count}. Nearest: {gpu}:{nearest} ({names}). "
+            f"Single-GPU options: {single}."
+        )
+    options = ", ".join(
+        f"{s.instance_type} ({s.vcpus} vCPU, {s.memory_gib:g} GiB)"
+        for s in sorted(specs, key=lambda s: s.vcpus) if s.gpus_per_instance == count
+    )
+    raise ValueError(
+        f"No {gpu}:{count} instance matches the requested instance type, CPUs and memory. "
+        f"Options: {options}."
+    )
 
 
-def aws_accelerators_for_instance(instance_type: str) -> tuple[str, int] | None:
-    for gpu_type in _AWS_GPU_CATALOG:
-        for spec in _supported_instance_specs(gpu_type):
-            if spec.instance_type == instance_type:
-                return gpu_type, spec.gpus_per_instance
-    return None
-
-
-def _supported_instance_specs(gpu_type: str) -> tuple[AwsGpuInstanceSpec, ...]:
-    spec = aws_gpu_instance_spec(gpu_type)
-    if _normalize_gpu_type(gpu_type) == "V100":
-        return (*_V100_SMALLER_INSTANCES, _AWS_GPU_CATALOG["V100"])
-    return (spec,) if spec else ()
+def aws_accelerators_for_instance(instance_type: str | None) -> tuple[str, int] | None:
+    spec = _INSTANCES.get(instance_type or "")
+    return (spec.gpu, spec.gpus_per_instance) if spec else None
 
 
 def aws_job_quota_vcpus(job: JobSpec) -> int | None:
-    specs = _supported_instance_specs(job.gpu_type)
-    if not specs or not job.gpu_count:
+    if not job.gpu_count:
         return None
-    requested_cpus = job.cpu_count or 0
-    if job.instance_type:
-        vcpus = next((spec.vcpus for spec in specs if spec.instance_type == job.instance_type), requested_cpus)
-        return vcpus * job.num_nodes if vcpus else None
-
-    for spec in specs:
-        if (
-            spec.gpus_per_instance >= job.gpu_count
-            and spec.vcpus >= requested_cpus
-            and spec.memory_gib >= (job.mem_gib or 0)
-        ):
-            return spec.vcpus * job.num_nodes
-    return requested_cpus * job.num_nodes if requested_cpus else None
+    spec = aws_instance_for_job(job)
+    vcpus = spec.vcpus if spec else job.cpu_count or 0
+    return vcpus * job.num_nodes if vcpus else None
 
 
 def aws_job_estimate_unavailable(job: JobSpec) -> str | None:
-    spec = aws_gpu_instance_spec(job.gpu_type)
     if job.gpu_count == 0:
         if job.instance_type:
             return "pricing and power for the pinned instance are unavailable"
         return "CPU-only instance pricing and power are unavailable"
     if job.gpu_count % 1:
         return "fractional accelerator pricing and power are unavailable"
-    if job.num_nodes != 1:
-        return "multi-node pricing and power are unavailable"
-    if (
-        spec is None or job.gpu_type.upper() not in _AWS_GPU_CATALOG
-        or job.gpu_count > spec.gpus_per_instance
-        or job.instance_type not in (None, spec.instance_type)
-    ):
-        return "hardware is outside the representative AWS GPU catalog"
+    spec = aws_instance_for_job(job)
+    if spec is None:
+        return "hardware is outside the AWS GPU catalog"
     if (
         job.constraints
         or (job.cpu_count is not None and job.cpu_count != spec.vcpus)
         or (job.mem_gib is not None and job.mem_gib != spec.memory_gib)
     ):
-        return "resource constraints are outside the representative AWS GPU catalog"
+        return "resource constraints are outside the AWS GPU catalog"
     return None

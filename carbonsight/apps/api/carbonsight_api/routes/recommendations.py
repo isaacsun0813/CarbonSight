@@ -2,9 +2,9 @@
 
 from pathlib import Path
 
+from carbonsight_core.cloud.aws.gpu_catalog import require_aws_shape
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
-from carbonsight_core.estimator.pricing import configure_pricing
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
@@ -18,7 +18,7 @@ router = APIRouter()
 
 
 class RecommendationRequest(BaseModel):
-    gpu_type: str = "A100"
+    gpu_type: str = "T4"
     gpu_count: int = 1
     duration_hours: float = Field(1.0, gt=0, allow_inf_nan=False)
     gpu_power_limit_w: float | None = Field(None, gt=0, allow_inf_nan=False)
@@ -48,6 +48,7 @@ def post_recommendations(req: RecommendationRequest, request: Request) -> dict:
         gpu_utilization=req.gpu_utilization,
     )
     try:
+        require_aws_shape(job)
         gpu_power_limit_w(job)
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from err
@@ -61,7 +62,6 @@ def post_recommendations(req: RecommendationRequest, request: Request) -> dict:
     if not config.watttime_username or not config.watttime_password:
         raise HTTPException(status_code=503, detail="Set WATTTIME_USERNAME and WATTTIME_PASSWORD.")
 
-    configure_pricing(config)
     watt_time = WattTimeClient(config)
     ranking = AwsRegionRankingService(reg, watt_time)
     try:

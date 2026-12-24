@@ -148,7 +148,7 @@ def _types(dyn: DynamicJob) -> list[DynamicEventType]:
 
 class TestDynamicLoop:
     def test_launch_then_succeed(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([True], [[SkyStatus.RUNNING, SkyStatus.RUNNING, SkyStatus.SUCCEEDED]])
         out = _loop(dyn, runner, FakeClock(T0))
@@ -162,7 +162,7 @@ class TestDynamicLoop:
         assert dyn.finalize(out.state).deadline_met
 
     def test_preempt_then_relaunch(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         dyn = ScriptedJob(job, _constraints(20.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner(
             [True, True],
@@ -183,7 +183,7 @@ class TestDynamicLoop:
         assert dyn.finalize(out.state).deadline_met
 
     def test_safety_net_launches_ondemand_without_simulating_completion(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         # slack (2.5h - 2h) < 2 * cold_start (1h): the Safety Net fires immediately
         dyn = DynamicJob(
             job, _constraints(2.5, cold_start_hours=0.5), _regions(), [], simulate_preemption=False,
@@ -197,7 +197,7 @@ class TestDynamicLoop:
         assert len(out.segments) == 1
 
     def test_launch_failure_retries_then_launches(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([False, True], [[SkyStatus.SUCCEEDED]])
         out = _loop(dyn, runner, FakeClock(T0))
@@ -213,7 +213,7 @@ class TestDynamicLoop:
         assert sources == [("launch", False), ("launch", True)]
 
     def test_repeated_launch_failures_give_up(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([False] * 5, [[SkyStatus.RUNNING]])
         out = _loop(dyn, runner, FakeClock(T0), max_launch_failures=3)
@@ -225,7 +225,7 @@ class TestDynamicLoop:
     def test_spot_failover_uses_ranked_eligible_regions_and_tracks_actual_region(
         self, failure_limit,
     ) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         region = _regions()[0]
         alternate = "us-east-1"
         dyn = DynamicJob(
@@ -250,7 +250,7 @@ class TestDynamicLoop:
             assert dyn.initial_launch is not None and dyn.initial_launch.region == REGION
 
     def test_ambiguous_launch_stops_without_marking_capacity_failure(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = SkyRunner(
             lambda region, spot: "", cwd=None, run_id="abc",
@@ -265,7 +265,7 @@ class TestDynamicLoop:
 
     @pytest.mark.parametrize("duration_hours", [0.25, 10.0])
     def test_deadline_with_job_still_running(self, duration_hours) -> None:
-        job = JobSpec(gpu_type="A100", duration_hours=duration_hours)
+        job = JobSpec(gpu_type="H100", duration_hours=duration_hours)
         dyn = ScriptedJob(job, _constraints(1.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([True], [[SkyStatus.RUNNING]])
         out = _loop(dyn, runner, FakeClock(T0))
@@ -280,7 +280,7 @@ class TestDynamicLoop:
         assert result.events[-1].event_type == DynamicEventType.MISSED_DEADLINE
 
     def test_unreadable_status_gives_up(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([True], [[SkyStatus.UNKNOWN]])
         out = _loop(dyn, runner, FakeClock(T0), max_unknown_polls=3)
@@ -289,7 +289,7 @@ class TestDynamicLoop:
         assert out.status == "unknown" and run_mod.observed_duration_hours(out.segments) is None
 
     def test_failed_job_stops_loop(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([True], [[SkyStatus.FAILED]])
         out = _loop(dyn, runner, FakeClock(T0))
@@ -302,7 +302,7 @@ class TestDynamicLoop:
             def decide(self, state):  # type: ignore[override]
                 return SchedulerDecision(chosen=None, safety_net=False, utility=0.0, reason="wait")
 
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = WaitingJob(job, _constraints(3.0), _regions(), [], simulate_preemption=False)
         runner = FakeRunner([], [])
         out = _loop(dyn, runner, FakeClock(T0), idle_tick_hours=1.0)
@@ -554,7 +554,7 @@ def test_execute_dynamic_run_exit_codes(monkeypatch, status, duration_hours, dea
     monkeypatch.setattr(run_mod, "DynamicJob", ScriptedJob)
     clock = FakeClock(T0)
     outcome = run_mod._execute_dynamic_run(
-        JobSpec(gpu_type="A100", duration_hours=duration_hours),
+        JobSpec(gpu_type="H100", duration_hours=duration_hours),
         _constraints(deadline_hours),
         _regions(),
         FakeRunner([True], [[status]]),  # type: ignore[arg-type]
@@ -569,7 +569,7 @@ def test_execute_dynamic_run_exit_codes(monkeypatch, status, duration_hours, dea
 
 class TestBudgetVsDeadlineMessages:
     def _call(self, budget: float | None):
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         constraints = _constraints(8.0)
         constraints = replace(constraints, carbon_budget_kg=budget)
         return run_mod._pick_region_with_dynamic_plan(
@@ -585,7 +585,7 @@ class TestBudgetVsDeadlineMessages:
 
 
 def test_runtime_estimate_exhausted_does_not_complete_running_job() -> None:
-    job = JobSpec(gpu_type="A100", duration_hours=0.25)
+    job = JobSpec(gpu_type="H100", duration_hours=0.25)
     dyn = ScriptedJob(job, _constraints(4.0), _regions(), [], simulate_preemption=False)
     runner = FakeRunner([True], [[SkyStatus.RUNNING, SkyStatus.RUNNING, SkyStatus.SUCCEEDED]])
     out = _loop(dyn, runner, FakeClock(T0))
@@ -598,8 +598,8 @@ def test_runtime_estimate_exhausted_does_not_complete_running_job() -> None:
 
 @pytest.mark.parametrize("missing", [None, "mapping", "response"])
 def test_dynamic_post_run_totals_use_observed_mode_and_exclude_idle(monkeypatch, missing):
+    from carbonsight_core.cloud.aws.prices import packaged_prices
     from carbonsight_core.estimator.power_model import expected_it_power_w
-    from carbonsight_core.estimator.pricing import estimate_cost_usd
     from carbonsight_core.watttime import LB_TO_KG
 
     alternate = "eu-north-1"
@@ -643,8 +643,8 @@ def test_dynamic_post_run_totals_use_observed_mode_and_exclude_idle(monkeypatch,
     ]
     assert outcome.totals.duration_hours == 0.5
     assert outcome.totals.cost_usd == pytest.approx(
-        estimate_cost_usd("T4", 1, 0.25, REGION, use_spot=True)
-        + estimate_cost_usd("T4", 1, 0.25, alternate),
+        0.25 * packaged_prices().hourly_usd(job, REGION, use_spot=True)
+        + 0.25 * packaged_prices().hourly_usd(job, alternate, use_spot=False),
     )
     if missing:
         assert outcome.totals.co2_kg is None

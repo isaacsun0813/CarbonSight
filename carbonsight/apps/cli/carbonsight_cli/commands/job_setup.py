@@ -15,10 +15,14 @@ from typing import Any
 
 import typer
 import yaml
-from carbonsight_core.cloud.aws.gpu_catalog import aws_accelerators_for_instance
+from carbonsight_core.cloud.aws.gpu_catalog import (
+    aws_accelerators_for_instance,
+    require_aws_shape,
+)
+from carbonsight_core.cloud.aws.live_prices import resolve_prices
+from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
-from carbonsight_core.estimator.pricing import configure_pricing
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
@@ -33,8 +37,6 @@ from carbonsight_core.watttime import WattTimeAuthError
 
 
 def parse_sky_accelerators(acc: Any) -> tuple[str, int | float]:
-    if acc is None or acc == "":
-        return "A100", 1
     if isinstance(acc, dict) and len(acc) == 1:
         gpu_type, count = next(iter(acc.items()))
     elif isinstance(acc, str) and (match := re.fullmatch(r"\s*(\d+)\s*[xX]\s*([^:\s]+)\s*", acc)):
@@ -278,6 +280,7 @@ def load_job_spec(
     """
     try:
         job = job_spec_from_sky_yaml(yaml_path, task=task)
+        require_aws_shape(job)
         gpu_power_limit_w(job)
     except ValueError as err:
         typer.echo(f"Error: {err}", err=True)
@@ -320,13 +323,22 @@ def load_registry(registry_file: Path) -> Registry:
 def load_config(*, live_pricing: bool, static_pricing: bool) -> Config:
     """Load env config and apply the live/static pricing flags. No credential check."""
     config = Config.from_env()
-    configure_pricing(
-        config,
-        live_aws_pricing=resolve_live_aws_pricing(
-            config, live_pricing=live_pricing, static_pricing=static_pricing
-        ),
+    config.live_aws_pricing = resolve_live_aws_pricing(
+        config, live_pricing=live_pricing, static_pricing=static_pricing
     )
     return config
+
+
+def load_prices(
+    config: Config, job: JobSpec, registry: Registry, *, use_spot: bool,
+) -> PriceTable:
+    """The prices for one command; warns when live AWS pricing falls back."""
+    # The baseline may pick a region without a grid mapping, so every AWS region needs a price.
+    regions = [entry.region_code for entry in registry.all_regions() if entry.provider == "aws"]
+    prices, warning = resolve_prices(config, job, regions, use_spot=use_spot)
+    if warning:
+        typer.echo(f"Warning: {warning}", err=True)
+    return prices
 
 
 def rank_or_exit(
@@ -338,6 +350,9 @@ def rank_or_exit(
     except (WattTimeAuthError, NoCarbonDataError) as err:
         typer.echo(f"Error: {err}", err=True)
         raise typer.Exit(1) from err
+    reason = next((r.cost_missing_reason for r in ranking.regions if r.cost_missing_reason), None)
+    if reason:
+        typer.echo(f"Cost unknown: {reason}. The cost ceiling was not applied.", err=True)
     for skipped in ranking.excluded:
         if skipped.rule != "cost_ceiling":
             typer.echo(f"  Skipping {skipped.region}: {skipped.reason}", err=True)

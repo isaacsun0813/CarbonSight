@@ -16,7 +16,6 @@ import pytest
 from carbonsight_cli.commands.run import patch_sky_yaml_with_cloud_region
 from carbonsight_cli.main import app
 from carbonsight_core.estimator.carbon_model import estimate_job_carbon_in_region
-from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION, estimate_cost_usd
 from carbonsight_core.models import JobSpec
 from carbonsight_core.scheduler import ScheduleChoice, pick_lowest_carbon_start
 from carbonsight_core.tracking import LedgerSummary, RunLedger, RunRecord
@@ -25,7 +24,7 @@ from typer.main import get_command
 UTC = UTC
 
 
-def _job(gpu_type: str = "A100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
+def _job(gpu_type: str = "H100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
     return JobSpec(gpu_type=gpu_type, gpu_count=gpu_count, duration_hours=duration_hours)
 
 
@@ -41,24 +40,6 @@ def _forecast(t0: datetime, values: list[float], step_min: int = 60) -> list[dic
 # ---------------------------------------------------------------------------
 
 class TestSpotPricing:
-    def test_spot_fraction_is_a_valid_discount(self) -> None:
-        assert 0.0 < SPOT_PRICE_FRACTION < 1.0
-
-    def test_on_demand_default_is_unchanged(self) -> None:
-        assert estimate_cost_usd("A100", 1, 1.0, "us-east-1") == pytest.approx(4.10, rel=0.01)
-
-    def test_spot_is_fraction_of_on_demand(self) -> None:
-        on_demand = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        spot = estimate_cost_usd("A100", 1, 1.0, "us-east-1", use_spot=True)
-        assert spot == pytest.approx(on_demand * SPOT_PRICE_FRACTION, rel=1e-6)
-
-    def test_spot_cheaper_across_regions_and_gpus(self) -> None:
-        for gpu in ("A100", "H100", "T4"):
-            for region in ("us-east-1", "eu-west-1", "ap-south-1"):
-                on_demand = estimate_cost_usd(gpu, 2, 3.0, region)
-                spot = estimate_cost_usd(gpu, 2, 3.0, region, use_spot=True)
-                assert spot < on_demand
-
     def test_estimate_region_cost_reflects_spot(self) -> None:
         """Spot must thread through the estimator, not just the raw pricing helper."""
         job = _job()
@@ -70,7 +51,7 @@ class TestSpotPricing:
             job, "aws", "us-east-1", [("PJM_DC", 1.0)], 0.9, wt, moer_override=400.0, use_spot=True
         )
         assert spot.expected_cost_usd == pytest.approx(
-            on_demand.expected_cost_usd * SPOT_PRICE_FRACTION, rel=1e-6
+            on_demand.expected_cost_usd * 0.35, rel=1e-6
         )
         # CO2 is independent of the billing model.
         assert spot.expected_co2_kg_mean == pytest.approx(on_demand.expected_co2_kg_mean, rel=0.15)

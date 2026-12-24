@@ -3,12 +3,8 @@
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.base import HAS_BOTO, BaseAWSProvider
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
-from carbonsight_core.cloud.aws.gpu_catalog import (
-    AwsGpuInstanceSpec,
-    aws_gpu_instance_spec,
-)
+from carbonsight_core.cloud.aws.gpu_catalog import AwsGpuInstanceSpec, aws_instance_for_job
 from carbonsight_core.cloud.aws.ondemand_pricing import OnDemandPriceProvider
-from carbonsight_core.cloud.aws.pricing_locations import pricing_location_for_region
 from carbonsight_core.cloud.aws.quota import QuotaChecker, QuotaResult
 from carbonsight_core.cloud.aws.spot_pricing import SpotPriceProvider
 
@@ -22,6 +18,5 @@ __all__ = [
     "QuotaChecker",
     "QuotaResult",
     "SpotPriceProvider",
-    "aws_gpu_instance_spec",
-    "pricing_location_for_region",
+    "aws_instance_for_job",
 ]

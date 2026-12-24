@@ -43,7 +43,7 @@ def _rank(forecasts, mappings=None, **job):
         registry, SimpleNamespace(get_forecast=lambda grid, **kwargs: forecasts[grid]),
     )
     return service.rank(
-        JobSpec(gpu_type="A100", gpu_utilization=0.7, **job), RankingRequest(max_cost_premium=10.0),
+        JobSpec(gpu_type="H100", gpu_utilization=0.7, **job), RankingRequest(max_cost_premium=10.0),
     )
 
 
@@ -118,7 +118,7 @@ def test_poll_ending_before_the_first_sample_keeps_monitoring():
         forecast_period_seconds=300,
     )
     dyn = DynamicJob(
-        JobSpec(gpu_type="A100", duration_hours=1.0),
+        JobSpec(gpu_type="H100", duration_hours=1.0),
         PlanConstraints(deadline_utc=now + timedelta(hours=8), now_utc=now),
         [region], [], simulate_preemption=False,
     )

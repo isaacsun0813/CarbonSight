@@ -1,8 +1,6 @@
 """Unit tests for plan_dynamic_job simulation loop."""
 
-from datetime import datetime, timedelta, timezone
-
-import pytest
+from datetime import UTC, datetime, timedelta
 
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
@@ -17,7 +15,7 @@ from carbonsight_core.planning import (
     plan_dynamic_job,
 )
 
-UTC = timezone.utc
+UTC = UTC
 
 
 def _forecast(t0: datetime, values: list[float], step_min: int = 60) -> list[dict]:
@@ -39,7 +37,7 @@ def _constraints(t0: datetime, deadline_hours: float, **kwargs) -> PlanConstrain
 class TestPlanDynamicJob:
     def test_completes_with_feasible_deadline(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-west-2",
@@ -54,7 +52,7 @@ class TestPlanDynamicJob:
 
     def test_missed_deadline_when_impossible(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=8.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=8.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -73,7 +71,7 @@ class TestPlanDynamicJob:
 
     def test_initial_launch_spot_by_default(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-west-2",
@@ -87,7 +85,7 @@ class TestPlanDynamicJob:
 
     def test_safety_net_uses_ondemand_when_tight(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -105,7 +103,7 @@ class TestPlanDynamicJob:
 
     def test_carbon_budget_can_fail_plan(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -127,7 +125,7 @@ class TestPlanDynamicJob:
 
     def test_carbon_budget_met_when_under_budget(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -141,7 +139,7 @@ class TestPlanDynamicJob:
 
     def test_empty_regions(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         result = plan_dynamic_job(job, _constraints(t0, 4.0), [])
         assert not result.deadline_met
         assert result.initial_launch is None
@@ -159,7 +157,7 @@ class TestDynamicJob:
 
     def test_methods_append_to_caller_events(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         events: list = []
         dyn = DynamicJob(job, _constraints(t0, 8.0), self._regions(t0), events)
 
@@ -189,7 +187,7 @@ class TestDynamicJob:
 
     def test_finalize_missed_deadline(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         dyn = DynamicJob(job, _constraints(t0, 8.0), self._regions(t0), [])
         result = dyn.finalize(dyn.make_initial_state())
         assert not result.deadline_met
@@ -197,7 +195,7 @@ class TestDynamicJob:
 
     def _launched(self, **kwargs):
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         dyn = DynamicJob(job, _constraints(t0, 12.0), self._regions(t0), [], **kwargs)
         chosen = SchedulerCandidate(
             region="us-west-2",
@@ -247,7 +245,7 @@ class TestDynamicJob:
 
     def test_fallback_without_run_to_completion_only_launches(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         # slack (2.5h - 2h) < 2 * cold_start (1h): the Safety Net fires immediately
         constraints = PlanConstraints(
             deadline_utc=t0 + timedelta(hours=2.5), now_utc=t0, cold_start_hours=0.5,
@@ -264,7 +262,7 @@ class TestDynamicJob:
 
     def test_wait_tick_advances_time_and_records_idle(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = DynamicJob(job, _constraints(t0, 8.0), self._regions(t0), [])
         state = dyn.make_initial_state()
         decision = SchedulerDecision(chosen=None, safety_net=False, utility=0.0, reason="wait")
@@ -286,7 +284,7 @@ class TestDynamicJobObservations:
         ]
 
     def _job(self, **kwargs) -> DynamicJob:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         return DynamicJob(job, _constraints(self.T0, 12.0), self._regions(), [], **kwargs)
 
     def _spot_decision(self, lifetime: float = 4.0) -> SchedulerDecision:
@@ -371,7 +369,7 @@ class TestDynamicJobObservations:
                 SpotObservation(self.T0 - timedelta(days=1, hours=-2), False, "preemption", "old"),
             ]
         }
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         result = plan_dynamic_job(
             job, _constraints(self.T0, 12.0), self._regions(), observations=history
         )
@@ -395,7 +393,7 @@ class TestDynamicJobObservations:
         assert dyn.prior_sources()["us-west-2"].startswith("history: 1 events")
 
     def test_plan_dynamic_job_accepts_advisor_bands(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         result = plan_dynamic_job(
             job, _constraints(self.T0, 12.0), self._regions(), advisor_bands={"us-west-2": 0}
         )

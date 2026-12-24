@@ -144,13 +144,17 @@ def test_planners_reject_unknown_runtime(planner_name: str) -> None:
         getattr(planning, planner_name)(JobSpec(gpu_type="T4"), constraints, [])
 
 
-def test_yaml_can_supply_power_limit_for_uncataloged_gpu(tmp_path: Path) -> None:
+def test_yaml_power_limit_overrides_the_catalog_but_not_what_aws_sells(tmp_path: Path) -> None:
     from carbonsight_cli.commands.job_setup import load_job_spec
     from carbonsight_core.estimator.power_model import gpu_power_limit_w
 
     path = _write_yaml(tmp_path, {"gpu_power_limit_w": 72})
     data = yaml.safe_load(path.read_text())
+    data["resources"]["accelerators"] = "T4:1"
+    path.write_text(yaml.safe_dump(data))
+    assert gpu_power_limit_w(load_job_spec(path, gpu_util=None, nvidia_smi=False)) == 72
+
     data["resources"]["accelerators"] = "future-gpu:1"
     path.write_text(yaml.safe_dump(data))
-    job = load_job_spec(path, gpu_util=None, nvidia_smi=False)
-    assert gpu_power_limit_w(job) == 72
+    with pytest.raises(typer.Exit):
+        load_job_spec(path, gpu_util=None, nvidia_smi=False)

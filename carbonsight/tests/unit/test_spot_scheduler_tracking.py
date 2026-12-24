@@ -16,7 +16,6 @@ from carbonsight_core.estimator.carbon_model import (
     it_mwh,
 )
 from carbonsight_core.estimator.power_model import expected_it_power_w
-from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION, estimate_cost_usd
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import ImmediateBaseline
 from carbonsight_core.scheduler import pick_lowest_carbon_start
@@ -24,7 +23,7 @@ from carbonsight_core.tracking import RunLedger, RunRecord, summarize_runs
 from carbonsight_core.watttime import LB_TO_KG
 
 
-def _make_job(gpu_type: str = "A100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
+def _make_job(gpu_type: str = "H100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
     return JobSpec(gpu_type=gpu_type, gpu_count=gpu_count, duration_hours=duration_hours)
 
 
@@ -40,23 +39,6 @@ def _mock_wt() -> MagicMock:
 
 
 class TestSpotPricing:
-    def test_spot_fraction_value(self) -> None:
-        assert SPOT_PRICE_FRACTION == 0.35
-
-    def test_on_demand_unchanged_by_default(self) -> None:
-        cost = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        assert cost == pytest.approx(4.10, rel=0.01)
-
-    def test_spot_is_fraction_of_on_demand(self) -> None:
-        on_demand = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        spot = estimate_cost_usd("A100", 1, 1.0, "us-east-1", use_spot=True)
-        assert spot == pytest.approx(on_demand * SPOT_PRICE_FRACTION, rel=0.001)
-
-    def test_spot_false_equals_on_demand(self) -> None:
-        a = estimate_cost_usd("A100", 1, 1.0, "eu-west-1")
-        b = estimate_cost_usd("A100", 1, 1.0, "eu-west-1", use_spot=False)
-        assert a == b
-
     def test_spot_threads_through_estimator(self) -> None:
         job = _make_job()
         on_demand = estimate_job_carbon_in_region(
@@ -68,7 +50,7 @@ class TestSpotPricing:
             moer_override=400.0, rng=random.Random(42), use_spot=True,
         )
         assert spot.expected_cost_usd == pytest.approx(
-            on_demand.expected_cost_usd * SPOT_PRICE_FRACTION, rel=0.001,
+            on_demand.expected_cost_usd * 0.35, rel=0.001,
         )
         assert spot.expected_co2_kg_mean == on_demand.expected_co2_kg_mean
 

@@ -47,6 +47,9 @@ class BaseAWSProvider:
             self._session = boto3.Session(profile_name=profile) if profile else boto3.Session()
         return self._session
 
+    def has_credentials(self) -> bool:
+        return HAS_BOTO and self._get_session().get_credentials() is not None
+
     def _client(self, service_name: str, region_name: str) -> Any:
         key = f"{service_name}:{region_name}"
         if key not in self._clients:

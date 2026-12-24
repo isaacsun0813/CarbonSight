@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from functools import partial
 
-from carbonsight_core.estimator.pricing import estimate_job_cost
+from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.survival import (
     DEFAULT_BUCKET_HOURS,
@@ -31,9 +31,11 @@ from carbonsight_core.planning.types import (
 from carbonsight_core.planning.utility import (
     calc_utility,
     carbon_rate_kg_per_hr,
+    cheapest_ondemand_rate,
     deadline_pressure,
     forecast_window_carbon,
     parse_forecast_utc,
+    priced_regions,
     progress_value,
 )
 
@@ -89,6 +91,7 @@ def _scheduler_candidate_for_region(
     checkpoint_region: str,
     region_code: str,
     mode: JobMode,
+    prices: PriceTable,
 ) -> SchedulerCandidate | None:
     """Build one scheduler candidate without enumerating all regions/modes."""
     if region.cloud_region != region_code:
@@ -97,9 +100,9 @@ def _scheduler_candidate_for_region(
     carb_rate = carbon_rate_kg_per_hr(job, moer)
     migration = _migration_cost(constraints, checkpoint_region, region.cloud_region)
     use_spot = mode == JobMode.SPOT
-    cost_rate = estimate_job_cost(
-        job.gpu_type, job.gpu_count, 1.0, region.cloud_region, use_spot=use_spot,
-    ).usd
+    cost_rate = prices.hourly_usd(job, region.cloud_region, use_spot=use_spot)
+    if cost_rate is None:
+        return None
     lifetime = (
         trackers[region.cloud_region].predict_lifetime_hours(now_utc)
         if use_spot
@@ -125,14 +128,6 @@ def _migration_cost(
     return constraints.migration_cost_usd.get((from_region, to_region), 0.0)
 
 
-def _cheapest_ondemand_rate(regions: list[RegionPlanInput], job: JobSpec) -> float:
-    rates = [
-        estimate_job_cost(job.gpu_type, job.gpu_count, 1.0, r.cloud_region, use_spot=False).usd
-        for r in regions
-    ]
-    return min(rates) if rates else 0.0
-
-
 def _build_scheduler_candidates(
     job: JobSpec,
     constraints: PlanConstraints,
@@ -140,20 +135,17 @@ def _build_scheduler_candidates(
     trackers: dict[str, VirtualInstanceTracker],
     now_utc: datetime,
     checkpoint_region: str,
+    prices: PriceTable,
 ) -> list[SchedulerCandidate]:
     candidates: list[SchedulerCandidate] = []
     for region in regions:
         moer = _moer_at_time(region.forecast_points, now_utc)
         carb_rate = carbon_rate_kg_per_hr(job, moer)
         migration = _migration_cost(constraints, checkpoint_region, region.cloud_region)
-        spot_cost = estimate_job_cost(
-            job.gpu_type, job.gpu_count, 1.0, region.cloud_region, use_spot=True,
-        ).usd
-        od_cost = estimate_job_cost(
-            job.gpu_type, job.gpu_count, 1.0, region.cloud_region, use_spot=False,
-        ).usd
+        spot_cost = prices.hourly_usd(job, region.cloud_region, use_spot=True)
+        od_cost = prices.hourly_usd(job, region.cloud_region, use_spot=False)
         lifetime = trackers[region.cloud_region].predict_lifetime_hours(now_utc)
-        if constraints.allow_spot:
+        if constraints.allow_spot and spot_cost is not None:
             candidates.append(
                 SchedulerCandidate(
                     region=region.cloud_region,
@@ -411,8 +403,11 @@ class DynamicJob:
         on_observation: Callable[[str, SpotObservation], None] | None = None,
         lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
         advisor_bands: Mapping[str, int] | None = None,
+        prices: PriceTable | None = None,
     ) -> None:
         job.require_duration_estimate()
+        self.prices = prices or packaged_prices()
+        regions = priced_regions(regions, job, self.prices)
         self.completed = False
         self.forecast_coverage_complete = True
         self.simulate_preemption = simulate_preemption
@@ -441,7 +436,7 @@ class DynamicJob:
         if on_observation is not None:
             for region, tracker in self.trackers.items():
                 tracker.on_observation = partial(on_observation, region)
-        self.c_od_min = _cheapest_ondemand_rate(regions, job)
+        self.c_od_min = cheapest_ondemand_rate(regions, job, self.prices)
         self.checkpoint = checkpoint_region or ""
         self.initial_launch: SchedulerCandidate | None = None
         self.spot_run_start: datetime | None = None
@@ -473,6 +468,7 @@ class DynamicJob:
             self.trackers,
             state.now_utc,
             self.checkpoint,
+            self.prices,
         )
         if self.job.gpu_count == 0 and not safety_net_triggered(state, self.constraints):
             spot = [
@@ -536,6 +532,7 @@ class DynamicJob:
             self.checkpoint,
             state.region,
             state.mode,
+            self.prices,
         )
         if candidate is None:
             return replace(state, mode=JobMode.IDLE)
@@ -759,6 +756,7 @@ def plan_dynamic_job(
     observations: Mapping[str, Sequence[SpotObservation]] | None = None,
     lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
     advisor_bands: Mapping[str, int] | None = None,
+    prices: PriceTable | None = None,
 ) -> DynamicPlanResult:
     """
     Simulate greedy spot + wait + Safety Net until work completes or deadline missed.
@@ -789,6 +787,7 @@ def plan_dynamic_job(
         observations=observations,
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,
+        prices=prices,
     )
     state = dyn.make_initial_state()
 

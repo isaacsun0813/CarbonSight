@@ -68,7 +68,7 @@ def test_every_aws_module_imports_without_boto3() -> None:
         import importlib
         for name in [
             "base", "gpu_catalog", "availability", "enabled_regions",
-            "quota", "spot_pricing", "ondemand_pricing", "pricing_locations",
+            "quota", "spot_pricing", "ondemand_pricing", "prices", "live_prices",
         ]:
             importlib.import_module("carbonsight_core.cloud.aws." + name)
         print("ALL_IMPORTED")
@@ -82,29 +82,29 @@ def test_providers_fail_open_without_boto3() -> None:
     proc = _run_without_boto3("""
         from carbonsight_core.cloud.aws import (
             EnabledRegionsProvider, InstanceAvailabilityChecker,
-            OnDemandPriceProvider, QuotaChecker, SpotPriceProvider,
+            QuotaChecker, SpotPriceProvider,
         )
         assert QuotaChecker().check_gpu_quota("us-east-1", 8).allowed is True
         assert InstanceAvailabilityChecker().check_instance_offering(
-            "us-east-1", "A100").available is True
+            "us-east-1", "p4d.24xlarge").available is True
         assert EnabledRegionsProvider().enabled_region_codes() is None
-        assert SpotPriceProvider().spot_price_per_gpu_hour("A100", "us-east-1") is None
-        assert OnDemandPriceProvider().ondemand_price_per_gpu_hour("A100", "us-east-1") is None
+        assert SpotPriceProvider().has_credentials() is False
         print("FAILS_OPEN")
     """)
     assert proc.returncode == 0, proc.stderr
     assert "FAILS_OPEN" in proc.stdout
 
 
-def test_cost_estimates_fall_back_to_static_tables_without_boto3() -> None:
-    """Live pricing off => the old static behaviour, not a crash."""
+def test_pricing_uses_the_packaged_list_without_boto3() -> None:
     proc = _run_without_boto3("""
-        from carbonsight_core.estimator.pricing import configure_pricing, estimate_job_cost
-        configure_pricing(live_aws_pricing=True)   # asked for live, but boto3 is absent
-        cost = estimate_job_cost("A100", 1, 1.0, "us-east-1", use_spot=False)
-        assert cost.usd > 0, cost
-        assert "cost:static_ondemand_fallback" in cost.notes, cost.notes
-        print("STATIC_FALLBACK")
+        from carbonsight_core.cloud.aws.live_prices import resolve_prices
+        from carbonsight_core.config import Config
+        from carbonsight_core.models import JobSpec
+        job = JobSpec(gpu_type="T4")
+        prices, warning = resolve_prices(Config(), job, ["us-east-1"], use_spot=False)
+        assert prices.source == "AWS public price list" and warning is None
+        assert prices.hourly_usd(job, "us-east-1", use_spot=False) > 0
+        print("PACKAGED")
     """)
     assert proc.returncode == 0, proc.stderr
-    assert "STATIC_FALLBACK" in proc.stdout
+    assert "PACKAGED" in proc.stdout

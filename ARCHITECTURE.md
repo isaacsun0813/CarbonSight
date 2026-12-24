@@ -175,7 +175,7 @@ eligible on-demand AWS region. Eligibility uses the registry, an explicit region
 pin and any enabled-region, quota and offering checks in use. Quota checks use the pinned shape or the smallest compatible catalog shape,
 and check requested vCPUs when a compatible shape is unavailable. Offering
 checks use the representative instance shape. They cannot establish available
-capacity or account headroom. The price model uses representative per-GPU rates
+capacity or account headroom. The price is that of the instance the job runs on
 and excludes setup, storage, transfers and other billing charges. Equal prices
 are resolved by region code. A region without a grid mapping can still win.
 
@@ -192,7 +192,7 @@ planning or running record visible.
 The snapshot keeps the decision time, price source and any captured WattTime
 forecast. Carbon requires valid MOER units, issuance by the decision time and
 coverage from every weighted grid over the comparison window. An unknown
-duration leaves job totals unavailable at decision time. CPU-only, multi-node
+duration leaves job totals unavailable at decision time. CPU-only
 and other unmodeled resource shapes can launch with their original resources,
 with their cost and carbon totals withheld. Deadline placement for CPU-only
 resources uses forecast carbon when GPU prices are unavailable.
@@ -341,12 +341,17 @@ updating an entry, retain exact variant names, update `reviewed_on`, and run the
 checks in `tests/unit/test_gpu_telemetry.py`. New entries and aliases are data-only changes;
 there is no network lookup during estimation and no automatic source refresh. This catalog
 covers power modeling only: AWS instance selection, quotas, and pricing have separate
-catalogs. AWS preflight/probing currently normalizes suffixes to a representative GPU
-family, so an explicit power-model variant does not establish matching launch support.
+catalogs. AWS instances are matched on the exact GPU name in the price file, so a
+power-model variant does not establish launch support.
 
 For each region-ranking request, we sample IT power **1000 times** (Monte Carlo) once for the job and reuse those samples across all candidate regions. Each region applies its own MOER, fetched outside the sampling loop. Sort the 1000 kg outcomes → **mean**, **p10**, **p90**. The range reflects the assumed utilization distribution, not validated confidence in actual emissions. GPU utilization is sampled uniformly from 60–90% unless supplied; CPU utilization is sampled uniformly from 40–60%. No normal distribution is imposed.
 
-**Cost** is separate: base $/GPU/hr × regional multiplier × count × hours. With `--spot` (default ON), cost uses either **live EC2 spot history** (when `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing`) via `describe_spot_price_history` (min across AZs, cached), or live/static on-demand × `SPOT_PRICE_FRACTION` (0.35) as fallback. With live pricing and `--no-spot`, on-demand cost uses **Pricing API** `get_products` (OnDemand terms only), mapped via `aws_pricing_locations`. Static tables remain the default when live pricing is off. IAM: `ec2:DescribeSpotPriceHistory`, `pricing:GetProducts`. It’s for **relative** ranking vs other regions, not a quote from AWS billing.
+**Cost** is separate: the hourly price of the whole instance the job runs on × nodes × hours. `aws_instance_for_job` picks the smallest instance with the requested GPU count (fractions round up) that meets the CPU and memory request; a GPU count AWS does not sell is rejected before ranking. One `PriceTable` (`cloud/aws/prices.py`) is built per command and used by the ranking, the planners, the totals and the baseline, and every output names its source and date.
+
+- **Live** (default when boto3 finds credentials): `pricing:GetProducts` for on-demand and `ec2:DescribeSpotPriceHistory` for current Spot prices (cheapest zone), only in the regions `ec2:DescribeRegions` reports enabled. Any API or permission error switches every region to the packaged list, so live and packaged prices are never compared with each other. A region AWS quotes no price for is skipped.
+- **Packaged** (`cloud/aws/gpu_prices.json`, built from AWS's public price list by `scripts/refresh_aws_prices.py`, refreshed by a weekly workflow that opens a pull request): used with `--static-pricing`, `CARBONSIGHT_LIVE_AWS_PRICING=0`, no credentials, and by the API, which never calls AWS. Spot is then estimated at 35% of on-demand (`heuristics/spot_price.py`).
+
+These are public list prices. Private discounts, Savings Plans and credits are not included, so it is for comparing regions, not a quote of your bill.
 
 **Forecast window:** each region is scored on its average forecast MOER over the whole job, starting at the moment of ranking (one hour when no `duration` is given). For a mapping with several grids it is the weighted sum of their averages. Power and hours are the same in every region, so this average decides the order. The average is over covered time; a region with more than 5 minutes uncovered counts as missing data. WattTime forecasts stop at 72h, so for longer jobs the remaining hours use the average of the forecast's last 24h (`heuristics/long_jobs.py`), and the output says how many hours were extrapolated. The p10 to p90 range covers power uncertainty only; it does not show whether one region reliably beats another.
 
@@ -358,7 +363,7 @@ For each region-ranking request, we sample IT power **1000 times** (Monte Carlo)
 
 - **Watts remain modeled.** `--nvidia-smi` supplies utilization, not measured power, and does not validate the assumed idle floor or linear power curve. MOER can be right and kg CO₂ can still be off if utilization is weird.
 - **Facility overhead is excluded.** We do not know the PUE, cooling system, or electrical losses of the specific cloud facility serving a job.
-- **Pricing** is static on-demand tables by default; optional live on-demand via Pricing API and live spot via EC2 API when `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing`.
+- **Pricing** is public list prices; without credentials it is a dated copy, and Spot is a flat 35% guess.
 - **Registry** is human-maintained; wrong WattTime v3 code → wrong grid. `mappings validate` exists for a reason.
 - **Post-run timing** is subprocess wall time, not guaranteed cluster semantics for every SkyPilot mode.
 
@@ -370,7 +375,7 @@ For each region-ranking request, we sample IT power **1000 times** (Monte Carlo)
 |-------------------|------|
 | CO₂ math, Monte Carlo, post-run | `carbonsight/packages/core/carbonsight_core/estimator/carbon_model.py` |
 | Watt curves, expected and sampled IT power | `.../estimator/power_model.py` |
-| $ estimates, spot/on-demand pricing | `.../estimator/pricing.py`, `.../cloud/aws/spot_pricing.py`, `.../cloud/aws/ondemand_pricing.py`, `.../cloud/aws/gpu_catalog.py` |
+| $ estimates, spot/on-demand pricing | `.../cloud/aws/prices.py`, `.../cloud/aws/live_prices.py`, `.../cloud/aws/gpu_catalog.py`, `.../cloud/aws/gpu_prices.json` |
 | AWS shared boto plumbing | `.../cloud/aws/base.py` |
 | Mapping drift / refresh | `.../mapping/validate.py`, `.../mapping/refresh.py` |
 | Preflight (quota, offerings, enabled regions) | `.../cloud/aws/` (`quota.py`, `availability.py`, `enabled_regions.py`) |

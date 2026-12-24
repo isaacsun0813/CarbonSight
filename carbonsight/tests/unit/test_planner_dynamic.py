@@ -1,7 +1,7 @@
 """Unit tests for dynamic scheduler skeleton."""
 
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
@@ -12,8 +12,6 @@ from carbonsight_core.planning import (
     pick_next_state,
     safety_net_triggered,
 )
-
-UTC = timezone.utc
 
 
 def _constraints(t0: datetime, deadline_hours: float, total_work: float = 4.0) -> PlanConstraints:
@@ -27,7 +25,7 @@ def _constraints(t0: datetime, deadline_hours: float, total_work: float = 4.0) -
 class TestSafetyNet:
     def test_triggered_when_slack_low(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         constraints = _constraints(t0, deadline_hours=4.5)
         state = replace(
             make_runtime_state(
@@ -43,7 +41,7 @@ class TestSafetyNet:
 
     def test_not_triggered_with_slack(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         constraints = _constraints(t0, deadline_hours=12.0)
         state = make_runtime_state(job, constraints, region="us-east-1", mode=JobMode.SPOT)
         assert not safety_net_triggered(state, constraints)
@@ -52,7 +50,7 @@ class TestSafetyNet:
 class TestPickNextState:
     def test_safety_net_forces_ondemand(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         constraints = _constraints(t0, deadline_hours=4.5)
         state = replace(
             make_runtime_state(job, constraints, region="us-east-1", mode=JobMode.SPOT),
@@ -83,7 +81,7 @@ class TestPickNextState:
 
     def test_fallback_picks_cheaper_ondemand(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         constraints = _constraints(t0, deadline_hours=4.5)
         state = replace(
             make_runtime_state(job, constraints, region="us-west-2", mode=JobMode.IDLE),
@@ -113,7 +111,7 @@ class TestPickNextState:
 
     def test_idle_picks_upgrade_when_utility_positive(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         constraints = _constraints(t0, deadline_hours=4.0)
         state = make_runtime_state(job, constraints, region="", mode=JobMode.IDLE)
         candidates = [
@@ -132,7 +130,7 @@ class TestPickNextState:
 
     def test_no_change_when_no_improvement(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         constraints = _constraints(t0, deadline_hours=12.0)
         state = make_runtime_state(
             job,

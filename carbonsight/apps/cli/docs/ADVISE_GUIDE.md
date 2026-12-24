@@ -44,7 +44,7 @@ Table or JSON
   Use `.get()` to avoid KeyError; `or ""` so we always have a string for parsing. **Best practice**: use `.get()` for optional dict keys; normalize to a single type (here, str).
 
 - **Accelerator parsing**  
-  Two formats: `"A100:1"` (type:count) and `"1x A100"` (count type). The code handles both; defaults (1 GPU, A100) when missing or unparseable. **Best practice**: document supported formats in a docstring; have safe defaults so bad input doesn't crash.
+  Two formats: `"A100:1"` (type:count) and `"1x A100"` (count type). The code handles both; an omitted accelerator is taken from a pinned `instance_type`, else the job is CPU-only; an unparseable one is an error.
 
 - **Duration parsing**  
   `duration` is read once in the refactor to avoid repeated `data.get("duration", ...)`. **Best practice**: read a value once into a variable instead of repeating the same get/expression; reject a duration that cannot be parsed.

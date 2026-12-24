@@ -71,7 +71,7 @@ def _forecast(failure: type[Exception] | None):
 
 def test_failed_region_is_excluded_and_cannot_outrank_a_real_one():
     service = AwsRegionRankingService(_registry(), SimpleNamespace(get_forecast=_forecast(WattTimeError)))
-    ranking = service.rank(JobSpec(gpu_type="A100"), RankingRequest(max_cost_premium=1.0))
+    ranking = service.rank(JobSpec(gpu_type="H100"), RankingRequest(max_cost_premium=1.0))
     assert [row.cloud_region for row in ranking.regions] == ["eu-north-1"]
     assert [(e.region, e.rule, e.reason) for e in ranking.excluded] == [("us-east-1", "missing_data", "boom")]
 
@@ -85,7 +85,7 @@ def test_bad_login_stops_after_one_attempt():
 
     service = AwsRegionRankingService(_registry(), SimpleNamespace(get_forecast=get_forecast))
     with pytest.raises(WattTimeAuthError):
-        service.rank(JobSpec(gpu_type="A100"), RankingRequest())
+        service.rank(JobSpec(gpu_type="H100"), RankingRequest())
     assert len(calls) == 1
 
 
@@ -102,7 +102,6 @@ def test_api_reports_missing_data(monkeypatch, tmp_path, case, status):
     monkeypatch.setattr(app.state, "registry_path", None if case == "no_registry" else path, raising=False)
     monkeypatch.setattr(recommendations, "Registry", _registry)
     monkeypatch.setattr(Registry, "load_json", lambda *a: None)
-    monkeypatch.setattr(recommendations, "configure_pricing", lambda config: None)
     user = "" if case == "no_credentials" else "user"
     monkeypatch.setattr(
         recommendations.Config, "from_env",

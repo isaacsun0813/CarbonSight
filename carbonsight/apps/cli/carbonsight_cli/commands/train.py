@@ -31,8 +31,8 @@ def build_train_yaml_dict(
     name: str | None,
     accelerators: str,
     duration: str | None,
-    cpus: int,
-    memory: int,
+    cpus: int | None,
+    memory: int | None,
     cloud: str,
 ) -> dict:
     """SkyPilot-style document: resources + duration + run."""
@@ -42,8 +42,8 @@ def build_train_yaml_dict(
         "resources": {
             "infra": cloud,
             "accelerators": accelerators,
-            "cpus": cpus,
-            "memory": memory,
+            **({"cpus": cpus} if cpus is not None else {}),
+            **({"memory": memory} if memory is not None else {}),
         },
         **({"duration": duration} if duration is not None else {}),
         "run": _run_line_for_script(script) + "\n",
@@ -72,10 +72,10 @@ def train_cmd(
         help="SkyPilot task name (default: carbonsight-<script stem>).",
     ),
     accelerators: str = typer.Option(
-        "A100:1",
+        "T4:1",
         "--accelerators",
         "-a",
-        help="SkyPilot accelerators string, e.g. A100:1 or T4:2.",
+        help="SkyPilot accelerators string, e.g. T4:1 or A100:8.",
     ),
     duration: str | None = typer.Option(
         None,
@@ -83,8 +83,8 @@ def train_cmd(
         "-d",
         help="Optional estimated runtime in d, h, m, s (e.g. 1h30m); omit for a one-hour comparison.",
     ),
-    cpus: int = typer.Option(8, "--cpus", help="CPU count in resources."),
-    memory: int = typer.Option(32, "--memory", "-m", help="Memory (GiB) in resources."),
+    cpus: int | None = typer.Option(None, "--cpus", help="CPU count in resources."),
+    memory: int | None = typer.Option(None, "--memory", "-m", help="Memory (GiB) in resources."),
     cloud: str = typer.Option("aws", "--cloud", help="resources.infra provider hint for SkyPilot (e.g. aws)."),
     explain: bool = typer.Option(False, "--explain", help="[advise] Extra context after the table"),
     json_out: bool = typer.Option(False, "--json", help="[advise] Machine-readable JSON"),
@@ -140,12 +140,12 @@ def train_cmd(
     live_pricing: bool = typer.Option(
         False,
         "--live-pricing",
-        help="Use live AWS EC2 spot prices for cost estimates (when --spot).",
+        help="Use your account's live AWS prices (the default when credentials exist).",
     ),
     static_pricing: bool = typer.Option(
         False,
         "--static-pricing",
-        help="Force static cost tables instead of live AWS pricing.",
+        help="Use the packaged AWS public price list instead of live prices.",
     ),
     finish_by: str | None = typer.Option(
         None,

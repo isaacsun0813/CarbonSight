@@ -11,11 +11,15 @@ class CostCeilingPolicy:
         """Sort by mean CO₂ and keep rows with cost <= (1 + premium) * cheapest.
 
         If none qualify, keep the greenest row so output is never empty for non-empty input.
+        The ceiling cannot apply when a cost is unknown.
         """
         if not rows:
             return [], []
         by_co2 = sorted(rows, key=lambda r: r.expected_co2_kg_mean)
-        ceiling = request.cost_ceiling_usd(min(r.expected_cost_usd for r in rows))
+        costs = [r.expected_cost_usd for r in rows]
+        if None in costs:
+            return by_co2, []
+        ceiling = request.cost_ceiling_usd(min(costs))
         kept = [r for r in by_co2 if r.expected_cost_usd <= ceiling] or by_co2[:1]
         excluded = [
             ExcludedRegion(

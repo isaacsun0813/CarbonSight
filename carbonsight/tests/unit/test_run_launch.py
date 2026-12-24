@@ -12,6 +12,7 @@ import yaml
 from carbonsight_cli.commands import job_setup
 from carbonsight_cli.commands import run as run_mod
 from carbonsight_cli.main import app
+from carbonsight_core.cloud.aws.prices import packaged_prices
 from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult
 from carbonsight_core.region_ranking import IMMEDIATE_BASELINE_POLICY
@@ -41,6 +42,10 @@ def _runs(yaml_path: Path):
         return []
     with RunLedger(path) as ledger:
         return ledger.all()
+
+
+def _t4(region: str) -> float:
+    return packaged_prices().hourly_usd(run_mod.JobSpec(gpu_type="T4"), region, use_spot=False)
 
 
 def _estimate() -> EstimateResult:
@@ -85,7 +90,7 @@ def harness(tmp_path: Path, monkeypatch):
             }
 
     class FakeEstimator:
-        def __init__(self, watt_time):
+        def __init__(self, watt_time, *, prices):
             pass
 
         def observed_totals(self, *args):
@@ -105,7 +110,6 @@ def harness(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         job_setup.Config, "from_env", classmethod(lambda cls: FakeConfig())
     )
-    monkeypatch.setattr(job_setup, "configure_pricing", lambda *a, **k: None)
     monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=lambda *a, **k: {}))
     def collect(self, job, **kwargs):
         rows = _runs(yaml_path)
@@ -487,7 +491,7 @@ def test_integral_decimal_accelerator_count_is_normalized(harness, accelerators)
     assert type(job.gpu_count) is int
 
 
-@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": {"T4": 1}}, 2), ({"accelerators": "T4:0.5"}, 1)])
+@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": "T4:0.5"}, 1)])
 def test_unmodeled_shapes_keep_resources_in_ordinary_launch(harness, capsys, resources, nodes):
     yaml_path, calls = harness
     yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources=resources, num_nodes=nodes)))
@@ -521,7 +525,7 @@ def test_known_instance_only_pin(harness):
     assert (job.gpu_type, job.gpu_count) == ("H100", 8)
 
 
-@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": "T4"}, 2), ({"accelerators": {"T4": 0.5}}, 1)])
+@pytest.mark.parametrize("resources, nodes", [({"cpus": "4+"}, 1), ({"accelerators": {"T4": 0.5}}, 1)])
 def test_unmodeled_shapes_keep_resources_in_deadline_launch(harness, monkeypatch, resources, nodes):
     yaml_path, _ = harness
     yaml_path.write_text(yaml.safe_dump(dict(JOB_YAML, resources=resources, num_nodes=nodes)))
@@ -637,11 +641,11 @@ def test_train_launch_uses_the_shared_ledger(harness):
     assert len(calls["launches"]) == 1
     assert run.run_id == calls["decision"].run_id
     assert run.status == "completed"
-    assert run.baseline_hourly_usd == pytest.approx(.53)
+    assert run.baseline_hourly_usd == pytest.approx(_t4("us-east-1"))
     assert run.baseline_region == "us-east-1" and run.baseline_forecast_source is None
     assert run.estimated_cost_usd == 10 and run.actual_cost_usd == 9
     assert yaml.safe_load(calls["launches"][0][0])["resources"]["infra"] == "aws/eu-north-1"
-    assert run.baseline_cost_usd == pytest.approx(.53)
+    assert run.baseline_cost_usd == pytest.approx(_t4("us-east-1"))
     assert calls["launches"][0][1]["cluster_name"] == f"cs-{run.run_id}"
 
 
@@ -663,12 +667,13 @@ def test_foreground_interrupt_keeps_run_and_cleanup_identity(harness, monkeypatc
 
 @pytest.mark.parametrize("missing_carbon", [False, True])
 def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch, missing_carbon):
+    from carbonsight_core.cloud.aws.prices import packaged_prices
     from carbonsight_core.estimator.carbon_model import (
         OBSERVED_EXECUTION_SEGMENTS,
         JobCarbonEstimator,
     )
     from carbonsight_core.estimator.power_model import expected_it_power_w
-    from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION
+    from carbonsight_core.models import JobSpec
     from carbonsight_core.planning import (
         JobMode,
         RegionPlanInput,
@@ -691,6 +696,9 @@ def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch
         SchedulerDecision(None, False, 0, "wait"),
         SchedulerDecision(fallback, True, 1, "deadline fallback"),
     ))
+
+    def t4(region, spot=False):
+        return packaged_prices().hourly_usd(JobSpec(gpu_type="T4"), region, use_spot=spot)
 
     def sleep(seconds):
         nonlocal now
@@ -772,7 +780,7 @@ def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch
     [run] = _runs(yaml_path)
     assert yaml.safe_load(yaml_path.read_text())["resources"]["accelerators"] == "H100:8"
     assert json.loads(run.job_spec_json)["gpu_type"] == "T4"
-    assert run.status == "completed" and run.baseline_cost_usd == pytest.approx(.53)
+    assert run.status == "completed" and run.baseline_cost_usd == pytest.approx(t4(baseline_region))
     assert run.duration_hours == 1 and run.actual_duration_hours == pytest.approx(1 / 3)
     assert run.actual_duration_basis == OBSERVED_EXECUTION_SEGMENTS
     assert run.actual_mode == "mixed" and run.use_spot is True
@@ -791,7 +799,7 @@ def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch
         ])
     assert json.loads(run.actual_segments) == expected_segments
     assert calls["launches"][1][1]["submitted"] > t0 + timedelta(minutes=15)
-    assert run.actual_cost_usd == pytest.approx((.53 * SPOT_PRICE_FRACTION + .53 * 1.15) / 6)
+    assert run.actual_cost_usd == pytest.approx((t4(spot_region, spot=True) + t4(fallback_region)) / 6)
     assert (run.actual_co2_kg is None) == missing_carbon
     with SpotObservationStore(yaml_path.parent / "runs.db") as store:
         observations = store.observations(spot_region, "g4dn.xlarge")
@@ -866,7 +874,7 @@ def test_unknown_runtime_round_trips_frozen_forecast_and_checks_exact_coverage(
     assert len(calls["launches"]) == 1
     assert row.duration_hours is row.estimated_cost_usd is row.baseline_cost_usd is row.baseline_co2_kg is None
     assert row.useful_duration_hours == .25
-    assert row.observed_work_baseline_cost_usd == pytest.approx(.53 * 1.15 * .25)
+    assert row.observed_work_baseline_cost_usd == pytest.approx(_t4("eu-north-1") * .25)
     assert (row.observed_work_baseline_co2_kg is not None) == (forecast_samples == 3)
     with RunLedger(yaml_path.parent / "runs.db") as ledger:
         summary = ledger.summary()

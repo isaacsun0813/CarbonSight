@@ -2,11 +2,7 @@
 
 import json
 
-from carbonsight_core.cloud.aws.base import HAS_BOTO, BaseAWSProvider, ClientError
-from carbonsight_core.cloud.aws.gpu_catalog import aws_gpu_instance_spec
-from carbonsight_core.cloud.aws.pricing_locations import (
-    pricing_location_for_region,
-)
+from carbonsight_core.cloud.aws.base import BaseAWSProvider
 
 PRICING_API_REGION = "us-east-1"
 EC2_SERVICE_CODE = "AmazonEC2"
@@ -32,10 +28,9 @@ def parse_ondemand_instance_price_usd(price_list_entry: str) -> float | None:
         return None
 
 
-def _build_get_products_filters(instance_type: str, pricing_location: str) -> list[dict[str, str]]:
+def _build_get_products_filters(instance_type: str) -> list[dict[str, str]]:
     return [
         {"Type": "TERM_MATCH", "Field": "instanceType", "Value": instance_type},
-        {"Type": "TERM_MATCH", "Field": "location", "Value": pricing_location},
         {"Type": "TERM_MATCH", "Field": "operatingSystem", "Value": "Linux"},
         {"Type": "TERM_MATCH", "Field": "tenancy", "Value": "Shared"},
         {"Type": "TERM_MATCH", "Field": "capacitystatus", "Value": "Used"},
@@ -44,45 +39,25 @@ def _build_get_products_filters(instance_type: str, pricing_location: str) -> li
 
 
 class OnDemandPriceProvider(BaseAWSProvider):
-    """Fetch on-demand $/GPU/hr from pricing.get_products; cache per (instance_type, location)."""
+    """Fetch on-demand instance prices for every region from pricing.get_products."""
 
-    def ondemand_price_per_gpu_hour(self, gpu_type: str, region_code: str) -> float | None:
-        """Return on-demand $/GPU/hr for the region, or None if unavailable."""
-        if not HAS_BOTO:
-            return None
-
-        spec = aws_gpu_instance_spec(gpu_type)
-        if spec is None:
-            return None
-
-        pricing_location = pricing_location_for_region(region_code)
-        if pricing_location is None:
-            return None
-
-        instance_type = spec.instance_type
-        cache_key = (instance_type, pricing_location)
-        cached = self._get_cached(cache_key)
+    def on_demand_prices(self, instance_type: str) -> dict[str, float]:
+        """Return region code -> USD/hour. API errors propagate."""
+        cached = self._get_cached(instance_type)
         if cached is not None:
             return cached
 
-        try:
-            client = self._client("pricing", PRICING_API_REGION)
-            resp = client.get_products(
-                ServiceCode=EC2_SERVICE_CODE,
-                Filters=_build_get_products_filters(instance_type, pricing_location),
-                MaxResults=1,
-            )
-            price_list = resp.get("PriceList", [])
-            if not price_list:
-                return None
-
-            instance_hr = parse_ondemand_instance_price_usd(price_list[0])
-            if instance_hr is None:
-                return None
-
-            price_per_gpu = instance_hr / spec.gpus_per_instance
-            return self._set_cached(cache_key, price_per_gpu)
-        except ClientError:
-            return None
-        except Exception:
-            return None
+        paginator = self._client("pricing", PRICING_API_REGION).get_paginator("get_products")
+        prices: dict[str, float] = {}
+        for page in paginator.paginate(
+            ServiceCode=EC2_SERVICE_CODE, Filters=_build_get_products_filters(instance_type),
+        ):
+            for entry in page.get("PriceList", []):
+                attributes = json.loads(entry).get("product", {}).get("attributes", {})
+                # Capacity Block rows match the same filters and are priced at $0.
+                if attributes.get("marketoption") != "OnDemand":
+                    continue
+                price = parse_ondemand_instance_price_usd(entry)
+                if price is not None and price > 0:
+                    prices[attributes.get("regionCode")] = price
+        return self._set_cached(instance_type, prices)

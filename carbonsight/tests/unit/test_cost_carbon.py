@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.estimator.carbon_model import (
     MONTE_CARLO_SAMPLES,
     JobCarbonEstimator,
@@ -22,7 +23,6 @@ from carbonsight_core.estimator.carbon_model import (
     estimate_job_carbon_in_region,
 )
 from carbonsight_core.estimator.power_model import expected_it_power_w, sample_power_params
-from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION, estimate_cost_usd
 from carbonsight_core.mapping.registry import CloudRegionEntry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
@@ -33,7 +33,7 @@ from conftest import flat_forecast
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_job(gpu_type: str = "A100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
+def _make_job(gpu_type: str = "H100", gpu_count: int = 1, duration_hours: float = 1.0) -> JobSpec:
     return JobSpec(gpu_type=gpu_type, gpu_count=gpu_count, duration_hours=duration_hours)
 
 
@@ -42,50 +42,6 @@ def _mock_wt() -> MagicMock:
     wt = MagicMock()
     wt.get_forecast.side_effect = AssertionError("HTTP should not be called when moer_override is set")
     return wt
-
-
-# ---------------------------------------------------------------------------
-# Pricing unit tests
-# ---------------------------------------------------------------------------
-
-class TestPricing:
-    def test_known_gpu_known_region_returns_positive(self) -> None:
-        cost = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        assert cost > 0
-
-    def test_us_east_1_a100_baseline(self) -> None:
-        # us-east-1 has multiplier 1.0; base A100 price is $4.10/GPU/hr
-        cost = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        assert cost == pytest.approx(4.10, rel=0.01)
-
-    def test_eu_region_costs_more_than_us_east(self) -> None:
-        us = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        eu = estimate_cost_usd("A100", 1, 1.0, "eu-west-1")
-        assert eu > us
-
-    def test_gpu_count_scales_linearly(self) -> None:
-        one = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        eight = estimate_cost_usd("A100", 8, 1.0, "us-east-1")
-        assert eight == pytest.approx(one * 8, rel=0.001)
-
-    def test_duration_scales_linearly(self) -> None:
-        one_hr = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        ten_hr = estimate_cost_usd("A100", 1, 10.0, "us-east-1")
-        assert ten_hr == pytest.approx(one_hr * 10, rel=0.001)
-
-    def test_unknown_gpu_type_uses_fallback(self) -> None:
-        # Should not raise — falls back to default price
-        cost = estimate_cost_usd("MYSTERY_GPU_9000", 1, 1.0, "us-east-1")
-        assert cost > 0
-
-    def test_unknown_region_uses_fallback(self) -> None:
-        cost = estimate_cost_usd("A100", 1, 1.0, "xx-unknown-99")
-        assert cost > 0
-
-    def test_h100_more_expensive_than_a100(self) -> None:
-        a100 = estimate_cost_usd("A100", 1, 1.0, "us-east-1")
-        h100 = estimate_cost_usd("H100", 1, 1.0, "us-east-1")
-        assert h100 > a100
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +357,7 @@ def test_unknown_runtime_estimates_are_labeled_one_hour_comparisons() -> None:
         watt_time=_mock_wt(), moer_override=400.0,
     )
     assert any("one_hour_comparison" in note for note in result.notes)
-    assert result.expected_cost_usd == estimate_cost_usd("T4", 1, 1.0, "us-east-1")
+    assert result.expected_cost_usd == packaged_prices().hourly_usd(job, "us-east-1", use_spot=False)
 
 
 def test_ranking_reuses_job_energy_samples_across_regions_but_not_requests() -> None:
@@ -510,22 +466,19 @@ def test_strict_post_run_keeps_spot_cost_when_historical_carbon_is_missing():
         require_coverage=True, use_spot=True,
     )
     assert actual.actual_duration_hours == 1
-    assert actual.actual_cost_usd == pytest.approx(0.53 * SPOT_PRICE_FRACTION)
+    assert actual.actual_cost_usd == packaged_prices().hourly_usd(job, "us-east-1", use_spot=True)
     assert actual.actual_co2_kg is None
 
 
-def test_observed_carbon_survives_missing_price(monkeypatch):
+def test_observed_carbon_survives_missing_price():
     start = datetime(2026, 1, 1, tzinfo=UTC)
     end = start + timedelta(minutes=5)
     wt = MagicMock()
     wt.get_historical.return_value = [{"point_time": start.isoformat(), "value": 100}]
 
-    def unavailable(*args, **kwargs):
-        raise ValueError("price unavailable")
-
-    monkeypatch.setattr("carbonsight_core.estimator.carbon_model.estimate_cost_usd", unavailable)
+    unpriced = PriceTable("test", start, {})
     job = _make_job("T4")
-    totals = JobCarbonEstimator(wt).observed_totals(
+    totals = JobCarbonEstimator(wt, prices=unpriced).observed_totals(
         job, {"us-east-1": [("GRID", 1)]}, [("us-east-1", "on_demand", start, end)],
     )
     assert totals.duration_hours == pytest.approx(1 / 12)

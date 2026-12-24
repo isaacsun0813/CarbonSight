@@ -49,12 +49,12 @@ class TestPowerModelGpuUtilization:
         assert expected_it_power_w(job) == power_it_w(job, u_gpu=0.42, u_cpu=0.5)
 
     def test_sample_u_gpu_fixed_when_spec_set(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.42)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.42)
         rng = random.Random(999)
         assert _sample_u_gpu(job, rng) == 0.42
 
     def test_sample_u_gpu_sampled_when_unset(self) -> None:
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         rng = random.Random(0)
         a = _sample_u_gpu(job, rng)
         rng = random.Random(0)
@@ -64,8 +64,8 @@ class TestPowerModelGpuUtilization:
 
     def test_telemetry_narrows_mc_spread_vs_default(self) -> None:
         """Fixed GPU util removes u_gpu variance; p90-p10 band should shrink materially."""
-        base = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
-        fixed = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.75)
+        base = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
+        fixed = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.75)
         rng = random.Random(42)
         base_spread = []
         fix_spread = []
@@ -80,10 +80,10 @@ class TestPowerModelGpuUtilization:
 class TestEstimateWithGpuUtilization:
     def test_high_util_increases_co2_vs_low_util(self) -> None:
         low = JobSpec(
-            gpu_type="A100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.1
+            gpu_type="H100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.1
         )
         high = JobSpec(
-            gpu_type="A100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.99
+            gpu_type="H100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.99
         )
         rng = random.Random(0)
         r_low = estimate_job_carbon_in_region(
@@ -125,7 +125,7 @@ def test_explicit_power_limit_must_be_positive_and_finite(limit: float) -> None:
 
 
 def test_gpu_catalog_has_unique_aliases_and_covers_aws_gpus() -> None:
-    from carbonsight_core.cloud.aws.gpu_catalog import _AWS_GPU_CATALOG
+    from carbonsight_core.cloud.aws.gpu_catalog import GPU_PRICE_FILE
     from carbonsight_core.estimator.power_model import _gpu_key
 
     aliases = []
@@ -134,7 +134,7 @@ def test_gpu_catalog_has_unique_aliases_and_covers_aws_gpus() -> None:
         assert spec["source_url"].startswith("https://")
         aliases.extend(_gpu_key(name) for name in (spec["name"], *spec["aliases"]))
     assert len(aliases) == len(set(aliases))
-    for gpu in _AWS_GPU_CATALOG:
+    for gpu in {row["gpu"] for row in GPU_PRICE_FILE["instances"].values()}:
         assert gpu_power_limit_w(JobSpec(gpu_type=gpu)) > 0
 
 
@@ -145,16 +145,12 @@ def test_default_deterministic_power_matches_sampling_mean() -> None:
     assert sum(sampled) / len(sampled) == pytest.approx(expected_it_power_w(job), rel=0.01)
 
 
-def test_api_requires_power_limit_for_unknown_gpu(monkeypatch) -> None:
+def test_api_rejects_a_gpu_aws_does_not_sell_even_with_a_power_limit() -> None:
     from carbonsight_api.main import app
     from fastapi.testclient import TestClient
 
-    monkeypatch.setattr(app.state, "registry_path", None, raising=False)
-    client = TestClient(app)
-    response = client.post("/v1/recommendations", json={"gpu_type": "unknown"})
-    assert response.status_code == 422
-    assert "gpu_power_limit_w" in response.json()["detail"]
-    response = client.post(
+    response = TestClient(app).post(
         "/v1/recommendations", json={"gpu_type": "unknown", "gpu_power_limit_w": 72},
     )
-    assert response.status_code == 503  # past validation; no registry here
+    assert response.status_code == 422
+    assert "Supported GPUs" in response.json()["detail"]

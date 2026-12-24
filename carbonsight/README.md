@@ -113,9 +113,13 @@ carbonsight train path/to/train.py --launch --dry-run   # show patched YAML
 carbonsight train path/to/train.py --launch --yes       # launch with SkyPilot
 ```
 
-Defaults: `A100:1`, unknown runtime, 8 CPUs, 32 GiB. Override with `--accelerators`, `--duration`, `--cpus`, `--memory`, `--name`.
+Defaults: `T4:1`, unknown runtime, CPUs and memory left to the instance. Override with `--accelerators`, `--duration`, `--cpus`, `--memory`, `--name`.
 
 Optional: `--gpu-util 0.72` or `--nvidia-smi` to anchor GPU power (see `examples/skypilot/train.yaml` comments).
+
+### Prices
+
+Costs are the public list price of the instance your job runs on, without private discounts, Savings Plans or credits. With AWS credentials, `advise`, `run` and `plan-static` read current prices; this needs `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory` and `ec2:DescribeRegions`. Otherwise, or with `--static-pricing`, they use a dated copy of AWS's public price list and estimate Spot at 35% of on-demand. Every output names the source and date. A GPU count AWS does not sell, such as `A100:1`, is rejected.
 
 ## Commands
 

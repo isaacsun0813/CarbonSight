@@ -6,6 +6,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
+from carbonsight_core.cloud.aws.gpu_catalog import (
+    aws_instance_for_job,
+    aws_job_estimate_unavailable,
+)
 from carbonsight_core.planning import (
     PlanCandidate,
     PlanConstraints,
@@ -19,6 +23,7 @@ from carbonsight_cli.commands.job_setup import (
     ensure_job_inputs,
     load_config,
     load_job_spec,
+    load_prices,
     load_registry,
     parse_finish_by,
     resolve_carbon_budget_kg,
@@ -94,13 +99,19 @@ def run_static_plan(
             carbon_price, yaml_path, carbonsight_block=carbonsight_block,
         ),
     )
+    if aws_instance_for_job(job) is None:
+        typer.echo(f"Error: {aws_job_estimate_unavailable(job)}.", err=True)
+        raise typer.Exit(1)
+    prices = load_prices(config, job, registry, use_spot=True)
     regions = build_region_plan_inputs(
         registry, WattTimeClient(config), job, constraints,
+        region_codes=prices.regions_for(job),
     )
-    result = plan_static_job(job, constraints, regions)
+    result = plan_static_job(job, constraints, regions, prices=prices)
     payload = {
         "experimental": True,
         "advisory_only": True,
+        "price_source": prices.label(use_spot=True),
         "best": _candidate_dict(result.best) if result.best is not None else None,
         "feasible_count": len(result.feasible),
         "filtered_counts": {
@@ -113,6 +124,7 @@ def run_static_plan(
         typer.echo(json.dumps(payload, indent=2))
     else:
         typer.echo("Experimental static plan (advisory only; does not launch or wait):")
+        typer.echo(f"  Prices: {payload['price_source']}")
         if result.best is not None:
             best = result.best
             typer.echo(
@@ -169,10 +181,10 @@ def plan_static_cmd(
         False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi.",
     ),
     live_pricing: bool = typer.Option(
-        False, "--live-pricing", help="Use live AWS pricing where supported.",
+        False, "--live-pricing", help="Use your account's live AWS prices (the default).",
     ),
     static_pricing: bool = typer.Option(
-        False, "--static-pricing", help="Force static cost tables.",
+        False, "--static-pricing", help="Use the packaged AWS public price list.",
     ),
     json_out: bool = typer.Option(
         False, "--json", help="Output a machine-readable plan.",

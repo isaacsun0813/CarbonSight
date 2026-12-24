@@ -32,9 +32,10 @@ from carbonsight_core.checkpoint import (
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
-    aws_gpu_instance_spec,
+    aws_instance_for_job,
     aws_job_estimate_unavailable,
 )
+from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
 from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.cloud.aws.spot_advisor import SpotAdvisorError, fetch_advisor_bands
@@ -84,6 +85,7 @@ from carbonsight_cli.commands.job_setup import (
     forecast_window_line,
     load_config,
     load_job_spec,
+    load_prices,
     load_registry,
     parse_duration_hours,
     parse_finish_by,
@@ -603,7 +605,7 @@ def _make_prober(config: Config, gpu_type: str, instance_type: str) -> Prober | 
         f"Probing spot capacity by launching {instance_type} and terminating it immediately. "
         "This bills real instances and needs vCPU quota."
     )
-    return lambda probe_region: spot_probe.probe(probe_region, gpu_type)
+    return lambda probe_region: spot_probe.probe(probe_region, instance_type)
 
 
 def _run_dynamic_loop(
@@ -834,6 +836,7 @@ def _execute_dynamic_run(
     observations: Mapping[str, Sequence[SpotObservation]] | None = None,
     on_observation: Callable[[str, SpotObservation], None] | None = None,
     advisor_bands: Mapping[str, int] | None = None,
+    prices: PriceTable | None = None,
 ) -> DynamicLoopOutcome:
     t0 = clock()
     constraints = replace(constraints, now_utc=t0)
@@ -846,6 +849,7 @@ def _execute_dynamic_run(
         observations=observations,
         on_observation=on_observation,
         advisor_bands=advisor_bands,
+        prices=prices,
     )
     state = dyn.make_initial_state()
 
@@ -880,7 +884,7 @@ def _execute_dynamic_run(
         outcome.exit_code = 0
     _estimate_execution(
         outcome, job, watt_time, {r.cloud_region: r.watttime_regions for r in region_inputs},
-        basis=OBSERVED_EXECUTION_SEGMENTS,
+        basis=OBSERVED_EXECUTION_SEGMENTS, prices=prices,
     )
     _echo_cleanup(outcome.handle)
     if outcome.interrupted:
@@ -1032,6 +1036,7 @@ def _pick_region_with_dynamic_plan(
     observations: Mapping[str, Sequence[SpotObservation]] | None = None,
     lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
     advisor_bands: Mapping[str, int] | None = None,
+    prices: PriceTable | None = None,
 ) -> tuple[str, bool, EstimateResult, DynamicPlanResult]:
     # Same read-only history as the real loop; the simulation never persists anything.
     _echo_lifetime_prior(observations, lifetime_bucket_hours, advisor_bands)
@@ -1042,6 +1047,7 @@ def _pick_region_with_dynamic_plan(
         observations=observations,
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,
+        prices=prices,
     )
     modeled = aws_job_estimate_unavailable(job) is None
     _echo_dynamic_plan(dyn, show_totals=modeled)
@@ -1209,6 +1215,7 @@ class _LaunchContext:
     region_inputs: list[RegionPlanInput] | None = None
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     spot_instance_type: str = ""
+    prices: PriceTable | None = None
     ordinary_spot_regions: list[str] = field(default_factory=list)
     ckpt_patch: CheckpointYamlPatch | None = None
 
@@ -1294,6 +1301,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     watt_time = WattTimeClient(config)
     quota_checker = QuotaChecker() if not options.skip_preflight else None
     availability_checker = InstanceAvailabilityChecker(config) if not options.skip_preflight else None
+    prices = load_prices(config, job, reg, use_spot=options.use_spot)
     enabled_regions_provider = EnabledRegionsProvider(config) if not options.skip_preflight else None
     ranking = AwsRegionRankingService(
         reg,
@@ -1301,6 +1309,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         quota_checker=quota_checker,
         availability_checker=availability_checker,
         enabled_regions_provider=enabled_regions_provider,
+        prices=prices,
     )
 
     effective_carbon_budget = resolve_carbon_budget_kg(
@@ -1310,7 +1319,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         options.carbon_price, yaml_path, carbonsight_block=carbonsight_block,
     )
 
-    gpu_spec = aws_gpu_instance_spec(job.gpu_type)
+    gpu_spec = aws_instance_for_job(job)
 
     return _LaunchContext(
         yaml_path=yaml_path,
@@ -1330,6 +1339,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         use_spot=options.use_spot,
         managed=options.managed,
         spot_instance_type=job.instance_type or (gpu_spec.instance_type if gpu_spec else ""),
+        prices=prices,
     )
 
 
@@ -1351,6 +1361,8 @@ def _collect_launch_estimates(ctx: _LaunchContext) -> None:
         )
         raise typer.Exit(1)
     typer.echo(forecast_window_line(ranking.forecast_window))
+    if ranking.price_source:
+        typer.echo(f"Prices: {ranking.price_source}")
     ctx.estimates = ranking.regions
 
 
@@ -1410,6 +1422,7 @@ def _select_region(ctx: _LaunchContext) -> None:
             observations=ctx.spot_history,
             lifetime_bucket_hours=DEFAULT_BUCKET_HOURS,
             advisor_bands=ctx.advisor_bands,
+            prices=ctx.prices,
         )
         ctx.region = region
         ctx.use_spot = use_spot
@@ -1534,6 +1547,7 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
             on_observation=record,
             spot_regions=spot_regions,
             advisor_bands=ctx.advisor_bands,
+            prices=ctx.prices,
         )
 
 
@@ -1609,6 +1623,7 @@ def _estimate_execution(
     mappings: Mapping[str, list[tuple[str, float]]],
     *,
     basis: str,
+    prices: PriceTable | None = None,
 ) -> None:
     if not outcome.segments:
         return
@@ -1623,7 +1638,7 @@ def _estimate_execution(
         outcome.detail = "SkyPilot launch region is unknown"
     else:
         try:
-            outcome.totals = JobCarbonEstimator(watt_time).observed_totals(job, mappings, outcome.segments)
+            outcome.totals = JobCarbonEstimator(watt_time, prices=prices).observed_totals(job, mappings, outcome.segments)
             missing = [
                 metric for metric, value in (
                     ("carbon", outcome.totals.co2_kg), ("cost", outcome.totals.cost_usd),
@@ -1698,7 +1713,7 @@ def _execute_foreground_launch(ctx: _LaunchContext, patched: str, sky_cwd: Path)
         _estimate_execution(
             outcome, ctx.job, ctx.watt_time,
             {row.cloud_region: row.watttime_regions for row in ctx.estimates},
-            basis=OBSERVED_TASK_WINDOW,
+            basis=OBSERVED_TASK_WINDOW, prices=ctx.prices,
         )
     if outcome.status == "unknown" and not outcome.detail:
         outcome.detail = "SkyPilot terminal job status unavailable"
@@ -1845,12 +1860,12 @@ def run_cmd(
     live_pricing: bool = typer.Option(
         False,
         "--live-pricing",
-        help="Use live AWS EC2 spot prices for cost estimates (when --spot).",
+        help="Use your account's live AWS prices (the default when credentials exist).",
     ),
     static_pricing: bool = typer.Option(
         False,
         "--static-pricing",
-        help="Force static cost tables instead of live AWS pricing.",
+        help="Use the packaged AWS public price list instead of live prices.",
     ),
     finish_by: str | None = typer.Option(
         None,
