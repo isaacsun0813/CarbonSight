@@ -115,19 +115,6 @@ Relevant code:
 - Core: `carbonsight/packages/core/carbonsight_core/mapping/refresh.py`
 - CLI: `carbonsight/apps/cli/carbonsight_cli/commands/mappings.py`
 
-### 5) Backtest harness (`carbonsight backtest run`)
-
-- **Purpose**: a reproducible synthetic experiment that reports:
-  - carbon savings vs a baseline region
-  - cost savings vs baseline
-  - regret (chosen vs oracle) and rank accuracy
-- **Note**: current implementation uses **synthetic MOER and synthetic pricing**, not WattTime/AWS data.
-
-Relevant code:
-
-- CLI entrypoint: `carbonsight/apps/cli/carbonsight_cli/commands/backtest.py`
-- Core implementation: `carbonsight/packages/core/carbonsight_core/backtest/runner.py`
-
 ## Optional API (FastAPI)
 
 The API mirrors the CLI “advise” flow and exposes minimal endpoints.

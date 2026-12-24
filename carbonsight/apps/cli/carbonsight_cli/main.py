@@ -4,7 +4,6 @@ import typer
 
 from carbonsight_cli.commands import (
     advise,
-    backtest,
     dashboard,
     history,
     mappings,
@@ -24,7 +23,6 @@ app.command("history")(history.history_cmd)
 app.command("report")(report.report_cmd)
 app.command("dashboard")(dashboard.dashboard_cmd)
 app.add_typer(mappings.mappings_group, name="mappings")
-app.add_typer(backtest.backtest_group, name="backtest")
 
 
 if __name__ == "__main__":
