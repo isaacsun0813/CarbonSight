@@ -5,10 +5,12 @@ from pathlib import Path
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.estimator.pricing import configure_pricing
+from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
-from carbonsight_core.watttime import WattTimeClient
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -28,12 +30,13 @@ class RecommendationRequest(BaseModel):
     )
     max_cost_premium: float = Field(
         0.20,
+        ge=0,
         description="Max fractional cost above cheapest region (0.2 = 20%%); same as CLI --max-cost-premium.",
     )
 
 
 @router.post("/recommendations")
-def post_recommendations(req: RecommendationRequest, request: Request) -> list[dict]:
+def post_recommendations(req: RecommendationRequest, request: Request) -> dict:
     """Rank regions greenest-first, filtered by cost premium vs cheapest (matches `carbonsight advise`)."""
     job = JobSpec(
         gpu_type=req.gpu_type,
@@ -50,22 +53,19 @@ def post_recommendations(req: RecommendationRequest, request: Request) -> list[d
         raise HTTPException(status_code=422, detail=str(err)) from err
     rpath: Path | None = getattr(request.app.state, "registry_path", None)
     if not rpath or not rpath.exists():
-        return []
+        raise HTTPException(status_code=503, detail="Mapping registry not found.")
 
     reg = Registry()
     reg.load_json(rpath)
     config = Config.from_env()
     if not config.watttime_username or not config.watttime_password:
-        return []
+        raise HTTPException(status_code=503, detail="Set WATTTIME_USERNAME and WATTTIME_PASSWORD.")
 
     configure_pricing(config)
     watt_time = WattTimeClient(config)
     ranking = AwsRegionRankingService(reg, watt_time)
-    estimates = ranking.collect_estimates(job)
-    if not estimates:
-        return []
-
-    visible, _, _ = AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(
-        estimates, req.max_cost_premium
-    )
-    return [r.model_dump(mode="json") for r in visible]
+    try:
+        result = ranking.rank(job, RankingRequest(max_cost_premium=req.max_cost_premium))
+    except (WattTimeAuthError, NoCarbonDataError) as err:
+        raise HTTPException(status_code=503, detail=str(err)) from err
+    return result.model_dump(mode="json")

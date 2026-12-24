@@ -72,7 +72,7 @@ class TestEnabledRegionsProvider:
         assert ec2.describe_regions.call_count == 1
 
 
-@pytest.mark.parametrize("rejected_by", ["account", "quota", "offering", "estimate"])
+@pytest.mark.parametrize("rejected_by", ["account", "quota", "offering"])
 @patch("carbonsight_core.estimator.carbon_model.JobCarbonEstimator.estimate_region")
 def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, rejected_by):
     registry = Registry()
@@ -87,8 +87,6 @@ def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, r
         mapping_confidence=0.9,
     )
     mock_estimate.return_value = result
-    if rejected_by == "estimate":
-        mock_estimate.side_effect = [RuntimeError("forecast unavailable"), result]
     provider, quota, offering = MagicMock(), MagicMock(), MagicMock()
     provider.enabled_region_codes.return_value = frozenset(
         ["eu-north-1"] if rejected_by == "account" else ["us-east-1", "eu-north-1"]
@@ -103,22 +101,20 @@ def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, r
         registry, MagicMock(), enabled_regions_provider=provider,
         quota_checker=quota, availability_checker=offering,
     )
-    skips, errors = [], []
+    skips = []
     assert ranking.collect_estimates(
         JobSpec(gpu_type="A100"), use_spot=True,
         on_region_skip=lambda region, reason: skips.append((region, reason)),
-        on_estimate_error=lambda region, err: errors.append((region, str(err))),
     ) == [result]
     reason = {
         "account": "region not enabled for this AWS account", "quota": "quota exceeded",
-        "offering": "not offered", "estimate": "forecast unavailable",
+        "offering": "not offered",
     }[rejected_by]
-    assert (errors if rejected_by == "estimate" else skips) == [("us-east-1", reason)]
-    assert (skips if rejected_by == "estimate" else errors) == []
+    assert skips == [("us-east-1", reason)]
     provider.enabled_region_codes.assert_called_once()
     assert quota.check_gpu_quota.call_count == (1 if rejected_by == "account" else 2)
     assert offering.check_instance_offering.call_count == (1 if rejected_by in {"account", "quota"} else 2)
-    assert mock_estimate.call_count == (2 if rejected_by == "estimate" else 1)
+    assert mock_estimate.call_count == 1
     assert quota.check_gpu_quota.call_args.kwargs["use_spot"] is True
 
 

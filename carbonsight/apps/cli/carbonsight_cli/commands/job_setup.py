@@ -3,8 +3,8 @@
 Command-agnostic helpers used by ``advise``, ``plan-static``, and ``run``:
 parsing SkyPilot YAML into a ``JobSpec``, resolving ``carbonsight`` block
 fields (CLI wins over YAML), and loading the job, registry, and config.
-No Typer commands are defined here, and no helper encodes a command's
-credential policy or output format — callers keep those.
+No Typer commands are defined here. Apart from ``rank_or_exit``'s error and
+skip lines, callers keep their credential policy and output format.
 """
 
 import re
@@ -19,13 +19,17 @@ from carbonsight_core.cloud.aws.gpu_catalog import aws_accelerators_for_instance
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.estimator.pricing import configure_pricing
+from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.models import JobSpec
+from carbonsight_core.models import JobSpec, RegionRanking
 from carbonsight_core.paths import (
     carbonsight_package_root_from_cli_command_file,
     resolve_registry_json_file,
 )
+from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.telemetry.nvidia_smi import sample_mean_gpu_utilization_from_nvidia_smi
+from carbonsight_core.watttime import WattTimeAuthError
 
 
 def parse_sky_accelerators(acc: Any) -> tuple[str, int | float]:
@@ -317,3 +321,18 @@ def load_config(*, live_pricing: bool, static_pricing: bool) -> Config:
         ),
     )
     return config
+
+
+def rank_or_exit(
+    service: AwsRegionRankingService, job: JobSpec, request: RankingRequest, *, use_spot: bool,
+) -> RegionRanking:
+    """Rank regions, printing skips to stderr; exit 1 on a rejected login or no carbon data."""
+    try:
+        ranking = service.rank(job, request, use_spot=use_spot)
+    except (WattTimeAuthError, NoCarbonDataError) as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from err
+    for skipped in ranking.excluded:
+        if skipped.rule != "cost_ceiling":
+            typer.echo(f"  Skipping {skipped.region}: {skipped.reason}", err=True)
+    return ranking

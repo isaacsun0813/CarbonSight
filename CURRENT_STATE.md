@@ -29,7 +29,7 @@ Key behavior from the code:
 - **GPU utilization**: fix `JobSpec.gpu_utilization` via `--gpu-util 0..1` or `--nvidia-smi` on `advise`/`run`/`train` (otherwise power model samples 0.6–0.9).
 - **Registry required**: the CLI loads a mapping registry JSON (defaults to a seeded file if present).
 - **Live AWS pricing (optional)**: `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing` uses EC2 spot history when `--spot`, and Pricing API on-demand when `--no-spot` (or `advise` without `--spot`). `--static-pricing` forces static tables. JSON may include `notes` like `cost:live_spot`, `cost:live_ondemand`, or `cost:static_*_fallback`.
-- **Credentials required for recommendations**: if WattTime credentials aren’t in env, the CLI prints an empty list (`--json`) or a message.
+- **Credentials and carbon data required**: without WattTime credentials, with a rejected login, or when no region has a forecast, the CLI prints one error and exits 1. A region without a forecast is left out; only a region pinned in the YAML can still launch (`run`, no deadline, no carbon budget), with carbon shown as `unknown`.
 
 Relevant code:
 
@@ -136,7 +136,7 @@ The API mirrors the CLI “advise” flow and exposes minimal endpoints.
   - `uvicorn carbonsight_api.main:app --reload`
 - **Endpoints**:
   - `GET /health`
-  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` (requires WattTime env vars; returns `[]` without them)
+  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...]}` (`503` for a missing registry, missing or rejected WattTime credentials, or no carbon data)
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
   - `POST /v1/mappings/revalidate`: runs mapping drift validation (same core as CLI `mappings validate`); returns JSON with `status` (`ok` / `drift`); `503` without WattTime creds
   - `POST /v1/runs` / `GET /v1/runs/{run_id}`: in-memory “runs store” (no Postgres wired yet)

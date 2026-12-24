@@ -32,7 +32,7 @@ from carbonsight_core.planning.utility import (
     calc_utility,
     carbon_rate_kg_per_hr,
     deadline_pressure,
-    estimate_window_carbon_kg,
+    forecast_window_carbon,
     parse_forecast_utc,
     progress_value,
 )
@@ -52,7 +52,7 @@ def safety_net_triggered(
 def _moer_at_time(forecast_points: list[dict], at: datetime) -> float:
     """MOER at ``at`` from chronologically sorted forecast points."""
     if not forecast_points:
-        return 400.0
+        raise ValueError("no forecast points")
     chosen = forecast_points[0]
     for p in forecast_points:
         t = parse_forecast_utc(p["point_time"])
@@ -60,7 +60,7 @@ def _moer_at_time(forecast_points: list[dict], at: datetime) -> float:
             chosen = p
         else:
             break
-    return float(chosen.get("value", 400.0))
+    return float(chosen["value"])
 
 
 def _scheduler_utility(
@@ -698,16 +698,8 @@ class DynamicJob:
     def _forecast_carbon(self, region: RegionPlanInput, start: datetime, end: datetime) -> float:
         if end <= start:
             return 0.0
-        if region.forecast_period_seconds is not None and self.forecast_coverage_complete:
-            try:
-                carbon, _ = estimate_window_carbon_kg(
-                    self.job, region.forecast_points, start, end, period_seconds=region.forecast_period_seconds,
-                )
-                return carbon
-            except (ValueError, OverflowError):
-                pass
-        self.forecast_coverage_complete = False
-        carbon, _ = estimate_window_carbon_kg(self.job, region.forecast_points, start, end)
+        carbon, _, complete = forecast_window_carbon(self.job, region, start, end)
+        self.forecast_coverage_complete &= complete
         return carbon
 
     def finalize(self, state: JobRuntimeState) -> DynamicPlanResult:
@@ -736,7 +728,9 @@ class DynamicJob:
             )
 
         budget = self.constraints.carbon_budget_kg
-        carbon_budget_met = budget is None or state.cumulative_carbon_kg <= budget
+        carbon_budget_met = budget is None or (
+            self.forecast_coverage_complete and state.cumulative_carbon_kg <= budget
+        )
 
         return DynamicPlanResult(
             deadline_met=deadline_met,

@@ -13,6 +13,7 @@ from carbonsight_core.planning import (
     it_mwh_for_duration,
     plan_static_job,
 )
+from carbonsight_core.planning.dynamic import plan_dynamic_job
 
 UTC = UTC
 
@@ -82,11 +83,13 @@ class TestStaticPlannerCarbonBudget:
             cloud_region="us-east-1",
             watttime_regions=[("PJM_DC", 1.0)],
             forecast_points=_forecast(t0, [2000.0] * 8),
+            forecast_period_seconds=3600,
         )
         clean = RegionPlanInput(
             cloud_region="us-west-2",
             watttime_regions=[("PACW", 1.0)],
             forecast_points=_forecast(t0, [100.0] * 8),
+            forecast_period_seconds=3600,
         )
         constraints = _constraints(t0, deadline_hours=8.0, carbon_budget_kg=5.0)
         result = plan_static_job(job, constraints, [dirty, clean])
@@ -237,3 +240,16 @@ class TestPlanningItEnergy:
             gpu_type="A100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.9,
         )
         assert it_mwh_for_duration(high, 1.0) > it_mwh_for_duration(low, 1.0)
+
+
+@pytest.mark.parametrize(("samples", "accepted"), [(8, True), (1, False)])
+def test_budget_needs_a_forecast_that_covers_the_job(samples: int, accepted: bool) -> None:
+    t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+    region = RegionPlanInput(
+        cloud_region="us-east-1", watttime_regions=[("PJM_DC", 1.0)],
+        forecast_points=_forecast(t0, [100.0] * samples), forecast_period_seconds=3600,
+    )
+    constraints = _constraints(t0, deadline_hours=4.0, carbon_budget_kg=1e6)
+    assert (plan_static_job(job, constraints, [region]).best is not None) is accepted
+    assert plan_dynamic_job(job, constraints, [region]).carbon_budget_met is accepted

@@ -24,6 +24,10 @@ class WattTimeError(Exception):
     pass
 
 
+class WattTimeAuthError(WattTimeError):
+    """WattTime rejected the login."""
+
+
 def assert_moer_units(data: Any) -> None:
     if not isinstance(data, dict):
         raise WattTimeError("Invalid WattTime response: expected an object")
@@ -61,6 +65,10 @@ class WattTimeClient:
             auth=(self._config.watttime_username, self._config.watttime_password),
             timeout=self._timeout,
         )
+        if r.status_code in (401, 403):
+            raise WattTimeAuthError(
+                "WattTime rejected the login. Check WATTTIME_USERNAME and WATTTIME_PASSWORD."
+            )
         r.raise_for_status()
         data = r.json()
         self._token = data.get("token")
@@ -97,12 +105,25 @@ class WattTimeClient:
             return r
         return r
 
+    def _get_json(
+        self, path: str, params: dict[str, Any] | None, client: httpx.Client | None,
+    ) -> Any:
+        try:
+            with client or httpx.Client() as c:
+                r = self._request("GET", path, c, params=params)
+                r.raise_for_status()
+                return r.json()
+        except httpx.HTTPStatusError as err:
+            # str(err) spans two lines; callers print one.
+            raise WattTimeError(
+                f"WattTime {err.request.url.path} failed: HTTP {err.response.status_code}"
+            ) from err
+        except (httpx.HTTPError, ValueError) as err:
+            raise WattTimeError(f"WattTime {path} failed: {type(err).__name__}") from err
+
     def my_access(self, client: httpx.Client | None = None) -> dict[str, Any]:
         """GET /v3/my-access: list regions, signal types, models."""
-        with client or httpx.Client() as c:
-            r = self._request("GET", "/v3/my-access", c)
-            r.raise_for_status()
-            return r.json()
+        return self._get_json("/v3/my-access", None, client)
 
     def region_from_loc(
         self,
@@ -112,15 +133,11 @@ class WattTimeClient:
         client: httpx.Client | None = None,
     ) -> dict[str, Any]:
         """GET /v3/region-from-loc?signal_type=co2_moer&latitude=...&longitude=..."""
-        with client or httpx.Client() as c:
-            r = self._request(
-                "GET",
-                "/v3/region-from-loc",
-                c,
-                params={"signal_type": signal_type, "latitude": latitude, "longitude": longitude},
-            )
-            r.raise_for_status()
-            return r.json()
+        return self._get_json(
+            "/v3/region-from-loc",
+            {"signal_type": signal_type, "latitude": latitude, "longitude": longitude},
+            client,
+        )
 
     def get_forecast(
         self,
@@ -130,17 +147,13 @@ class WattTimeClient:
         client: httpx.Client | None = None,
     ) -> dict[str, Any]:
         """GET /v3/forecast. Returns data with units (must be lbs_co2_per_mwh for kg)."""
-        with client or httpx.Client() as c:
-            r = self._request(
-                "GET",
-                "/v3/forecast",
-                c,
-                params={"region": region, "signal_type": signal_type, "horizon_hours": min(horizon_hours, MAX_FORECAST_HOURS)},
-            )
-            r.raise_for_status()
-            data = r.json()
-            assert_moer_units(data)
-            return data
+        data = self._get_json(
+            "/v3/forecast",
+            {"region": region, "signal_type": signal_type, "horizon_hours": min(horizon_hours, MAX_FORECAST_HOURS)},
+            client,
+        )
+        assert_moer_units(data)
+        return data
 
     def get_historical(
         self,
@@ -155,22 +168,18 @@ class WattTimeClient:
         Returns a list of ``{"point_time": str, "value": float}`` dicts with MOER
         values in lbs CO₂ per MWh, ordered by ``point_time`` ascending.
         """
-        with client or httpx.Client() as c:
-            r = self._request(
-                "GET",
-                "/v3/historical",
-                c,
-                params={
-                    "region": region,
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "signal_type": signal_type,
-                },
-            )
-            r.raise_for_status()
-            data = r.json()
-            assert_moer_units(data)
-            return data.get("data", [])
+        data = self._get_json(
+            "/v3/historical",
+            {
+                "region": region,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "signal_type": signal_type,
+            },
+            client,
+        )
+        assert_moer_units(data)
+        return data.get("data", [])
 
     def get_signal_index(
         self,
@@ -179,15 +188,9 @@ class WattTimeClient:
         client: httpx.Client | None = None,
     ) -> dict[str, Any]:
         """GET /v3/signal-index. Fallback for ranking; percentile, not raw MOER."""
-        with client or httpx.Client() as c:
-            r = self._request(
-                "GET",
-                "/v3/signal-index",
-                c,
-                params={"region": region, "signal_type": signal_type},
-            )
-            r.raise_for_status()
-            return r.json()
+        return self._get_json(
+            "/v3/signal-index", {"region": region, "signal_type": signal_type}, client,
+        )
 
     @staticmethod
     def moer_lb_per_mwh_to_kg_co2(lb_per_mwh: float, energy_mwh: float) -> float:

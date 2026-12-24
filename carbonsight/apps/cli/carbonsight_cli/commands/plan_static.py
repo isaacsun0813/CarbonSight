@@ -156,7 +156,7 @@ def plan_static_cmd(
     ),
     max_cost_premium: float = typer.Option(
         0.20,
-        "--max-cost-premium",
+        "--max-cost-premium", min=0.0,
         help="Maximum extra cost versus the cheapest feasible candidate.",
     ),
     registry_path: Path | None = typer.Option(

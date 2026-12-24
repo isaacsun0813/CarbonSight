@@ -16,7 +16,7 @@ from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult
 from carbonsight_core.region_ranking import IMMEDIATE_BASELINE_POLICY
 from carbonsight_core.tracking import RunLedger
-from httpx import ReadTimeout
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeError
 from typer.testing import CliRunner
 
 JOB_YAML = {
@@ -51,7 +51,6 @@ def _estimate() -> EstimateResult:
         expected_co2_kg_mean=1.0,
         expected_co2_kg_p10=0.8,
         expected_co2_kg_p90=1.2,
-        carbon_available=True,
         mapping_confidence=1.0,
     )
 
@@ -162,10 +161,13 @@ def test_preview_prints_yaml_without_launch_or_run(harness, capsys, option, mess
 @pytest.mark.parametrize("forecast_timeout", [False, True])
 def test_persisted_plan_requires_forecast_carbon(harness, monkeypatch, capsys, forecast_timeout):
     yaml_path, calls = harness
+    # Only a pinned region may launch without a forecast.
+    resources = {**JOB_YAML["resources"], "infra": "aws/eu-north-1"}
+    yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "resources": resources}))
 
     def forecast(*args, **kwargs):
         if forecast_timeout:
-            raise ReadTimeout("forecast timed out")
+            raise WattTimeError("forecast timed out")
         return {"data": [{"value": 100}]}
 
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
@@ -177,9 +179,37 @@ def test_persisted_plan_requires_forecast_carbon(harness, monkeypatch, capsys, f
     assert run.estimated_cost_usd > 0
     assert (run.estimated_co2_kg is None) is forecast_timeout
     output = capsys.readouterr().out
-    assert ("IT CO2 mean (ranking)=unavailable" in output) is forecast_timeout
+    assert ("IT CO2 mean (ranking)=unknown" in output) is forecast_timeout
     if not forecast_timeout:
         assert f"IT CO2 mean (ranking)={run.estimated_co2_kg:.2f}kg" in output
+
+
+@pytest.mark.parametrize("case", ["bad_login", "no_data", "budget", "deadline"])
+def test_launch_refuses_without_carbon_data(harness, monkeypatch, capsys, case):
+    yaml_path, calls = harness
+    overrides = {"dry_run": True}
+    if case in ("budget", "deadline"):
+        resources = {**JOB_YAML["resources"], "infra": "aws/eu-north-1"}
+        yaml_path.write_text(yaml.safe_dump({**JOB_YAML, "resources": resources}))
+    if case == "budget":
+        overrides["carbon_budget_kg"] = 10.0
+    if case == "deadline":
+        overrides["finish_by"] = datetime(2030, 1, 1, tzinfo=UTC)
+
+    def forecast(*args, **kwargs):
+        if case == "bad_login":
+            raise WattTimeAuthError("WattTime rejected the login.")
+        raise WattTimeError("forecast timed out")
+
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
+    monkeypatch.setattr(run_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    with pytest.raises(typer.Exit) as excinfo:
+        _run(yaml_path, **overrides)
+
+    assert excinfo.value.exit_code == 1
+    [line] = capsys.readouterr().err.strip().splitlines()
+    assert line.startswith("Error: ")
+    assert calls["launches"] == []
 
 
 @pytest.mark.parametrize("preview", [False, True])
@@ -904,19 +934,20 @@ def test_deadline_plan_requires_forecast_coverage_from_every_grid(harness, monke
     assert ("planner IT CO2=unavailable" in output) is not full_coverage
 
 
-def test_advise_marks_fallback_carbon_unavailable(harness, monkeypatch):
+@pytest.mark.parametrize("error", [WattTimeAuthError("rejected"), WattTimeError("timed out")])
+def test_advise_refuses_without_carbon_data(harness, monkeypatch, error):
     from carbonsight_cli.commands import advise as advise_mod
 
-    yaml_path, _ = harness
-    unavailable = _estimate().model_copy(update={"carbon_available": False})
-    monkeypatch.setattr(advise_mod, "WattTimeClient", lambda config: object())
-    monkeypatch.setattr(advise_mod.AwsRegionRankingService, "collect_estimates", lambda *a, **kw: [unavailable])
-    runner = CliRunner()
-    args = ["advise", "--yaml", str(yaml_path)]
-    table = runner.invoke(app, args)
-    assert table.exit_code == 0 and "unavailable" in table.output
-    result = runner.invoke(app, args + ["--json"])
-    assert result.exit_code == 0, result.output
-    [row] = json.loads(result.output)
-    assert row["expected_cost_usd"] == 10
-    assert row["expected_co2_kg_mean"] is row["expected_co2_kg_p10"] is row["expected_co2_kg_p90"] is None
+    yaml_path, calls = harness
+
+    def forecast(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(advise_mod.AwsRegionRankingService, "collect_estimates", calls["collect_estimates"])
+
+    monkeypatch.setattr(advise_mod, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=forecast))
+    result = CliRunner().invoke(app, ["advise", "--yaml", str(yaml_path), "--json"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    [line] = result.stderr.strip().splitlines()
+    assert str(error) in line

@@ -111,6 +111,7 @@ class TestPlanDynamicJob:
                 cloud_region="us-east-1",
                 watttime_regions=[("PJM_DC", 1.0)],
                 forecast_points=_forecast(t0, [5000.0] * 8),
+                forecast_period_seconds=3600,
             ),
         ]
         result = plan_dynamic_job(
@@ -132,6 +133,7 @@ class TestPlanDynamicJob:
                 cloud_region="us-east-1",
                 watttime_regions=[("PJM_DC", 1.0)],
                 forecast_points=_forecast(t0, [5000.0] * 8),
+                forecast_period_seconds=3600,
             ),
         ]
         result = plan_dynamic_job(job, _constraints(t0, 8.0, carbon_budget_kg=1e6), regions)

@@ -32,7 +32,7 @@ from carbonsight_core.checkpoint import (
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
-    aws_instance_type_for_gpu,
+    aws_gpu_instance_spec,
     aws_job_estimate_unavailable,
 )
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
@@ -48,6 +48,7 @@ from carbonsight_core.estimator.carbon_model import (
     ObservedTotals,
     observed_duration_hours,
 )
+from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.planning import (
@@ -85,6 +86,7 @@ from carbonsight_cli.commands.job_setup import (
     load_registry,
     parse_duration_hours,
     parse_finish_by,
+    rank_or_exit,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
@@ -105,7 +107,7 @@ def _echo_dynamic_plan(
         carbon = f"{dyn.total_carbon_kg:.2f}kg" if dyn.forecast_coverage_complete else "unavailable"
         typer.echo(f"  Cost: ${dyn.total_cost_usd:.2f}  IT carbon (planner): {carbon}")
         if not dyn.carbon_budget_met:
-            typer.echo("  Carbon budget exceeded")
+            typer.echo("  Carbon budget not met")
     if dyn.initial_launch:
         typer.echo(
             f"  Initial launch: {dyn.initial_launch.region} "
@@ -810,6 +812,12 @@ def _echo_actual_totals(totals: ObservedTotals, *, basis: str) -> None:
     typer.echo(f"\nActual IT CO₂ estimate: {co2} | {basis}: {hours} | Cost estimate: {cost}")
 
 
+def _carbon_budget_problem(result: DynamicPlanResult, budget_kg: float) -> str:
+    if not result.forecast_coverage_complete and result.total_carbon_kg <= budget_kg:
+        return f"forecast does not cover the whole plan, so the {budget_kg:.2f}kg budget cannot be checked"
+    return f"projected IT carbon exceeds the budget of {budget_kg:.2f}kg"
+
+
 def _execute_dynamic_run(
     job: JobSpec,
     constraints: PlanConstraints,
@@ -884,14 +892,9 @@ def _execute_dynamic_run(
     if outcome.status != "completed":
         typer.echo("Error: finish-by deadline reached before the job finished.", err=True)
         return outcome
-    if (
-        result is not None
-        and constraints.carbon_budget_kg is not None
-        and result.total_carbon_kg > constraints.carbon_budget_kg
-    ):
+    if result is not None and not result.carbon_budget_met:
         typer.echo(
-            f"Warning: the planner projects IT carbon above the {constraints.carbon_budget_kg:.2f}kg budget.",
-            err=True,
+            f"Warning: {_carbon_budget_problem(result, constraints.carbon_budget_kg)}.", err=True,
         )
     return outcome
 
@@ -997,10 +1000,7 @@ def _build_dynamic_plan_inputs(
         typer.echo("Error: finish-by must be in the future.", err=True)
         raise typer.Exit(1)
 
-    visible, _, _ = AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(
-        estimates, max_cost_premium,
-    )
-    allowed = frozenset(e.cloud_region for e in visible)
+    allowed = frozenset(e.cloud_region for e in estimates)
     constraints = PlanConstraints.from_finish_by(
         effective_finish_by,
         now_utc,
@@ -1049,8 +1049,7 @@ def _pick_region_with_dynamic_plan(
         raise typer.Exit(1)
     if not dyn.carbon_budget_met:
         typer.echo(
-            f"Dynamic plan: projected IT carbon exceeds the budget of {constraints.carbon_budget_kg:.2f}kg.",
-            err=True,
+            f"Dynamic plan: {_carbon_budget_problem(dyn, constraints.carbon_budget_kg)}.", err=True,
         )
         raise typer.Exit(1)
 
@@ -1075,18 +1074,13 @@ def _pick_region_with_dynamic_plan(
 
 def _pick_static_region(
     estimates: list[EstimateResult],
-    max_cost_premium: float,
     *,
     preferred_region: str | None = None,
     show_totals: bool = True,
 ) -> tuple[str, str, EstimateResult]:
-    best = next((row for row in estimates if row.cloud_region == preferred_region), None)
-    if best is None:
-        best = AwsRegionRankingService.pick_best_region_for_launch(estimates, max_cost_premium)
-    if best is None:
-        typer.echo("No region selected.", err=True)
-        raise typer.Exit(1)
-    ranking_carbon = f"{best.expected_co2_kg_mean:.2f}kg" if best.carbon_available else "unavailable"
+    """Return ``preferred_region``'s row, else the top-ranked one."""
+    best = next((row for row in estimates if row.cloud_region == preferred_region), estimates[0])
+    ranking_carbon = f"{best.expected_co2_kg_mean:.2f}kg" if best.carbon_available else "unknown"
     typer.echo(
         f"\nChosen: {best.cloud}/{best.cloud_region}" + (
             f"  IT CO2 mean (ranking)={ranking_carbon}  "
@@ -1304,6 +1298,8 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         options.carbon_price, yaml_path, carbonsight_block=carbonsight_block,
     )
 
+    gpu_spec = aws_gpu_instance_spec(job.gpu_type)
+
     return _LaunchContext(
         yaml_path=yaml_path,
         task=task,
@@ -1320,35 +1316,28 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         effective_carbon_price=effective_carbon_price,
         use_spot=options.use_spot,
         managed=options.managed,
-        spot_instance_type=job.instance_type or aws_instance_type_for_gpu(job.gpu_type) or "",
+        spot_instance_type=job.instance_type or (gpu_spec.instance_type if gpu_spec else ""),
     )
 
 
 def _collect_launch_estimates(ctx: _LaunchContext) -> None:
-    def _skip(region_code: str, reason: str) -> None:
-        typer.echo(f"  Skipping {region_code}: {reason}", err=True)
-
-    def _estimate_warn(region_code: str, err: BaseException) -> None:
-        typer.echo(f"  Warning {region_code}: {err}", err=True)
-
-    estimates = ctx.ranking.collect_estimates(
-        ctx.job,
-        use_spot=ctx.options.use_spot,
+    request = RankingRequest(
+        max_cost_premium=ctx.options.max_cost_premium,
         region_pin=ctx.explicit_region,
-        on_region_skip=_skip,
-        on_estimate_error=_estimate_warn,
+        carbon_budget_kg=ctx.effective_carbon_budget,
     )
-    if not estimates and ctx.explicit_region is not None:
+    ranking = rank_or_exit(ctx.ranking, ctx.job, request, use_spot=ctx.options.use_spot)
+    if not ranking.regions and ctx.explicit_region is not None:
         typer.echo(f"No eligible estimate for the pinned AWS region {ctx.explicit_region}.", err=True)
         raise typer.Exit(1)
 
-    if not estimates:
+    if not ranking.regions:
         typer.echo(
             "No regions available after enabled-region, quota, availability, and WattTime checks.",
             err=True,
         )
         raise typer.Exit(1)
-    ctx.estimates = estimates
+    ctx.estimates = ranking.regions
 
 
 def _select_region(ctx: _LaunchContext) -> None:
@@ -1361,6 +1350,9 @@ def _select_region(ctx: _LaunchContext) -> None:
             typer.echo("Cannot enforce a carbon budget for this resource shape.", err=True)
             raise typer.Exit(1)
     if ctx.effective_finish_by is not None:
+        if not all(row.carbon_available for row in ctx.estimates):
+            typer.echo("Error: a deadline plan needs a forecast; remove the deadline to launch now.", err=True)
+            raise typer.Exit(1)
         _echo_finish_by_source(ctx.effective_finish_by, options.finish_by)
         plan_constraints, region_inputs = _build_dynamic_plan_inputs(
             ctx.registry,
@@ -1415,7 +1407,6 @@ def _select_region(ctx: _LaunchContext) -> None:
             ]
         cloud, region, best = _pick_static_region(
             ctx.estimates,
-            options.max_cost_premium,
             preferred_region=next(iter(ctx.ordinary_spot_regions), None),
             show_totals=unavailable is None,
         )
@@ -1488,11 +1479,10 @@ def _build_checkpoint_patch(ctx: _LaunchContext) -> None:
 def _ordered_spot_regions(
     ctx: _LaunchContext, eligible_regions: set[str] | None = None, *, fetch_scores: bool = True
 ) -> list[str]:
-    visible, _, _ = AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(
-        ctx.estimates, ctx.options.max_cost_premium
-    )
-    if eligible_regions is not None:
-        visible = [row for row in visible if row.cloud_region in eligible_regions]
+    visible = [
+        row for row in ctx.estimates
+        if eligible_regions is None or row.cloud_region in eligible_regions
+    ]
     if fetch_scores and len(visible) > 1 and ctx.job.instance_type:
         scores = get_spot_placement_scores(
             ctx.job.instance_type, ctx.job.num_nodes, [row.cloud_region for row in visible]
@@ -1796,7 +1786,7 @@ def run_cmd(
     managed: bool = typer.Option(False, "--managed", help="Use sky jobs launch (managed spot) instead of sky launch"),
     yes: bool = typer.Option(False, "--yes", "-y", help="Pass --yes to SkyPilot (skip confirmation prompt)"),
     max_cost_premium: float = typer.Option(
-        0.20, "--max-cost-premium",
+        0.20, "--max-cost-premium", min=0.0,
         help="Max extra cost vs cheapest region (0.20 = up to 20%% more). Greener region wins within budget.",
     ),
     registry_path: Path | None = typer.Option(None, "--registry", help="Override path to registry JSON"),

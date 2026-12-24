@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from carbonsight_core.estimator.carbon_model import LB_TO_KG, it_mwh, time_weighted_moer
 from carbonsight_core.estimator.power_model import expected_it_power_w
 from carbonsight_core.models import JobSpec
-from carbonsight_core.planning.types import JobMode
+from carbonsight_core.planning.types import JobMode, RegionPlanInput
 
 
 def parse_forecast_utc(ts: str) -> datetime:
@@ -34,6 +34,23 @@ def estimate_window_carbon_kg(
     energy_mwh = it_mwh_for_duration(job, duration_hours)
     carbon_kg = moer_lb * energy_mwh * LB_TO_KG
     return carbon_kg, moer_lb
+
+
+def forecast_window_carbon(
+    job: JobSpec, region: RegionPlanInput, start_utc: datetime, finish_utc: datetime,
+) -> tuple[float, float, bool]:
+    """Return carbon, MOER, and whether the forecast covers the whole window."""
+    if region.forecast_period_seconds is not None:
+        try:
+            carbon_kg, moer_lb = estimate_window_carbon_kg(
+                job, region.forecast_points, start_utc, finish_utc,
+                period_seconds=region.forecast_period_seconds,
+            )
+            return carbon_kg, moer_lb, True
+        except (ValueError, OverflowError):
+            pass
+    carbon_kg, moer_lb = estimate_window_carbon_kg(job, region.forecast_points, start_utc, finish_utc)
+    return carbon_kg, moer_lb, False
 
 
 def carbon_rate_kg_per_hr(job: JobSpec, moer_lb_per_mwh: float) -> float:
