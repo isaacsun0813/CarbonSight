@@ -123,14 +123,16 @@ Relevant code:
 
 The API mirrors the CLI “advise” flow. It may change and must not be exposed to the internet. Everything except `/health` needs an API key, with per-key and per-address limits held in memory. Without a WattTime login, the CLI can rank through it with `CARBONSIGHT_API_KEY` and `CARBONSIGHT_API_URL`; no public service exists.
 
+- **Not deployed**: see `docs/HOSTED_RUNBOOK.md`
 - **Start**:
   - `uvicorn carbonsight_api.main:app --reload`
 - **Endpoints**:
   - `GET /health`
   - `GET /v1/openapi.json`: the schema (the `/docs` pages are off)
-  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for missing or rejected WattTime credentials, or no carbon data)
+  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` when no region has a current forecast). Jobs are one hour or more, and carbon is rounded to two significant figures, which still lets a caller estimate the grid's MOER
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
-  - `GET /v1/ready`: `503` when WattTime credentials are missing; makes no WattTime call
+  - `GET /v1/ready`: `503` when no grid has a current forecast
+  - Forecasts (every 15 minutes) and AWS prices (every 6 hours) are refreshed on a timer and held in memory; a request never calls WattTime or AWS
   - Errors are `{"detail": "<one line>"}`; `401` bad key, `429` rate limit; unknown fields and out-of-range values get `422`
 
 Relevant code:

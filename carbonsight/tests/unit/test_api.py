@@ -5,48 +5,45 @@ from types import SimpleNamespace
 import pytest
 from carbonsight_api.deps import get_registry
 from carbonsight_api.main import app
-from carbonsight_api.routes import recommendations
+from carbonsight_api.refresh import ServerData
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient, WattTimeError
-from conftest import down_and_up_registry, flat_forecast
+from carbonsight_core.watttime import WattTimeAuthError, WattTimeError
+from conftest import down_and_up_registry, served_forecast
 from fastapi.testclient import TestClient
 
 
 @pytest.fixture
 def client(monkeypatch, api_client) -> TestClient:
     monkeypatch.setitem(app.dependency_overrides, get_registry, down_and_up_registry)
-    _set_login(monkeypatch, "user")
+    _serve(monkeypatch, "ok")
     return api_client
 
 
-def _set_login(monkeypatch, value: str) -> None:
-    # Set to empty rather than deleted, so a local .env cannot fill them back in.
-    monkeypatch.setenv("WATTTIME_USERNAME", value)
-    monkeypatch.setenv("WATTTIME_PASSWORD", value)
-
-
-def _fake_watttime(monkeypatch, case: str) -> None:
+def _serve(monkeypatch, case: str) -> None:
+    """Fill the server's snapshot the way one refresh pass would."""
     def get_forecast(grid, **kwargs):
         if case == "bad_login":
             raise WattTimeAuthError("rejected")
         if case == "no_data" or grid == "DOWN":
             raise WattTimeError("boom")
-        return flat_forecast(100.0)
+        return served_forecast(100.0)
 
-    monkeypatch.setattr(
-        recommendations, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=get_forecast),
-    )
+    data = ServerData(down_and_up_registry())
+    monkeypatch.setitem(app.state._state, "data", data)
+    if case != "not_fetched":
+        data.refresh_forecasts(SimpleNamespace(check_login=lambda: None, get_forecast=get_forecast))
 
 
 @pytest.mark.parametrize(("case", "status"), [
-    ("ok", 200), ("no_credentials", 503), ("bad_login", 503), ("no_data", 503),
+    ("ok", 200), ("not_fetched", 503), ("bad_login", 503), ("no_data", 503),
 ])
-def test_recommendations_report_missing_data(client, monkeypatch, case, status):
-    _fake_watttime(monkeypatch, case)
-    if case == "no_credentials":
-        _set_login(monkeypatch, "")
+def test_recommendations_and_readiness_report_missing_data(client, monkeypatch, case, status):
+    _serve(monkeypatch, case)
     response = client.post("/v1/recommendations", json={})
     assert response.status_code == status, response.text
+    assert client.get("/v1/ready").status_code == status
+    assert client.get("/v1/regions").status_code == 200
+    assert client.get("/health").status_code == 200
     body = response.json()
     if case == "ok":
         assert [row["cloud_region"] for row in body["regions"]] == ["eu-north-1"]
@@ -56,22 +53,14 @@ def test_recommendations_report_missing_data(client, monkeypatch, case, status):
         assert list(body) == ["detail"]
 
 
-@pytest.mark.parametrize(("login", "ready"), [("", 503), ("rejected", 200)])
-def test_only_readiness_needs_credentials_and_nothing_calls_watttime(client, monkeypatch, login, ready):
-    monkeypatch.setattr(WattTimeClient, "__init__", lambda *args: pytest.fail("called WattTime"))
-    _set_login(monkeypatch, login)
-    assert client.get("/v1/ready").status_code == ready
-    assert client.get("/v1/regions").status_code == 200
-    assert client.get("/health").status_code == 200
-
-
 @pytest.mark.parametrize(("body", "field"), [
     ('{"duration_hours": 1e300}', "duration_hours"),
     ('{"duration_hours": NaN}', "duration_hours"),
+    ('{"duration_hours": 0.5}', "duration_hours"),
     ('{"gpu_count": 1000000000000000000}', "gpu_count"),
     ('{"gpu_count": -5}', "gpu_count"),
     ('{"max_cost_premium": -9}', "max_cost_premium"),
-    ('{"gpu_type": "' + "x" * 5_000_000 + '"}', "gpu_type"),
+    ('{"gpu_type": "' + "x" * 10_000 + '"}', "gpu_type"),
     ('{"surprise": "secret-value"}', "surprise"),
     ('{"' + "x" * 1000 + '": 1}', "body"),
     ('{"gpu_count": ', "body"),
@@ -100,7 +89,6 @@ def test_a_shape_aws_does_not_sell_is_rejected(client, body, expected):
 
 
 def test_an_empty_ranking_is_an_error(client, monkeypatch):
-    _fake_watttime(monkeypatch, "ok")
     monkeypatch.setitem(app.dependency_overrides, get_registry, Registry)
     response = client.post("/v1/recommendations", json={})
     assert response.status_code == 503

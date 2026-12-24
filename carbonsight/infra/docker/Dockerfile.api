@@ -1,15 +1,23 @@
-FROM python:3.11-slim
+# python:3.11-slim; see docs/HOSTED_RUNBOOK.md to update the digest.
+FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d
 
 WORKDIR /app
+ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Copy project root (carbonsight monorepo)
-COPY packages/core /app/packages/core
-COPY apps/api /app/apps/api
-COPY pyproject.toml /app/
+COPY infra/docker/requirements.txt .
+RUN pip install --require-hashes -r requirements.txt
 
-RUN pip install --no-cache-dir -e ".[api]" && \
-    pip install uvicorn[standard]
+COPY pyproject.toml README.md ./
+COPY packages packages
+COPY apps apps
+# `pip check` fails the build if the lock file is missing something pyproject.toml asks for.
+RUN pip install --no-deps --no-build-isolation ".[api,aws]" && pip check && rm -rf packages apps build
 
-ENV PYTHONPATH=/app/packages/core:/app/apps/api
+RUN useradd --system --uid 10001 carbonsight
+USER 10001
 
-CMD ["uvicorn", "carbonsight_api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# One process: forecasts and rate limits are held in memory.
+# h11 because it limits header size; httptools buffers endless headers until memory runs out.
+CMD ["uvicorn", "carbonsight_api.main:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--workers", "1", "--limit-concurrency", "32", "--timeout-keep-alive", "5", "--no-access-log", \
+     "--http", "h11", "--h11-max-incomplete-event-size", "16384"]

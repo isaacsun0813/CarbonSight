@@ -25,6 +25,15 @@ def flat_forecast(value: float, *, hours: float = 72) -> dict:
     return forecast_from(lambda _: value, hours=hours)
 
 
+def served_forecast(value: float, *, issued: datetime | None = None) -> dict:
+    """A forecast as WattTime sends it, with the issue time and units a snapshot needs."""
+    issued = issued or datetime.now(UTC)
+    return {
+        **forecast_from(lambda _: value, start=issued),
+        "meta": {"generated_at": issued.isoformat(), "units": "lbs_co2_per_mwh"},
+    }
+
+
 def grid_registry(grids: dict[str, str]) -> Registry:
     """A registry of AWS regions, each on the one grid ``grids`` names."""
     registry = Registry()

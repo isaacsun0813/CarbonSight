@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
-from carbonsight_core.cloud.aws.gpu_catalog import aws_instance_for_job
+from carbonsight_core.cloud.aws.gpu_catalog import GPU_PRICE_FILE, aws_instance_for_job
 from carbonsight_core.cloud.aws.ondemand_pricing import OnDemandPriceProvider
 from carbonsight_core.cloud.aws.prices import LIVE_SOURCE, PriceTable, packaged_prices
 from carbonsight_core.cloud.aws.spot_pricing import SpotPriceProvider
@@ -35,6 +35,11 @@ def resolve_prices(
         spot_provider=spot_provider,
         enabled_regions_provider=enabled_regions_provider,
     )
+
+
+def load_all_prices(config: Config, regions: Sequence[str]) -> tuple[PriceTable, str | None]:
+    """:func:`load_live_prices` for every instance type that can be ranked, Spot included."""
+    return load_live_prices(config, list(GPU_PRICE_FILE["instances"]), regions, use_spot=True)
 
 
 def load_live_prices(

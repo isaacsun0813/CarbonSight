@@ -1,0 +1,2 @@
+# Build tools the image installs from the lock file alongside the dependencies.
+setuptools>=77

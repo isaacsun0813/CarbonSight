@@ -182,7 +182,7 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
             path = httpx.URL(url).path
             with (directory / "http.jsonl").open("a") as output:
                 output.write(json.dumps({"path": path}) + "\\n")
-            if str(url) == "https://api.watttime.org/v2/login":
+            if str(url) == "https://api.watttime.org/login":
                 payload = {"token": "stub-token"}
             else:
                 assert str(url).startswith("https://api.watttime.org/v3/"), url
@@ -294,4 +294,4 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
     assert f"{baseline_carbon - actual_carbon:+.2f} kg" in report
     assert f"{us_east - eu_north_spot:+.2f} USD" in report
     requests = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
-    assert {request["path"] for request in requests} == {"/v2/login", "/v3/forecast", "/v3/historical"}
+    assert {request["path"] for request in requests} == {"/login", "/v3/forecast", "/v3/historical"}

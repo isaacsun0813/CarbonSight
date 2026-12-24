@@ -1,0 +1,10 @@
+# Only what Dockerfile.api copies, so that no local `.env` or virtualenv reaches the build.
+*
+!pyproject.toml
+!README.md
+!packages
+!apps
+!infra/docker/requirements.txt
+**/__pycache__
+**/*.egg-info
+**/.env*
