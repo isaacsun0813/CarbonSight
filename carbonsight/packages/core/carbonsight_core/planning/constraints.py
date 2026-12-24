@@ -51,7 +51,7 @@ def filter_by_priority(
         if misses_deadline:
             filtered_out["deadline"].append(c)
             continue
-        over_carbon_cap = carbon_cap is not None and c.carbon_kg > carbon_cap
+        over_carbon_cap = carbon_cap is not None and (not c.carbon_complete or c.carbon_kg > carbon_cap)
         if over_carbon_cap:
             filtered_out["carbon_budget"].append(c)
             continue

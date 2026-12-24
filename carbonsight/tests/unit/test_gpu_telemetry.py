@@ -157,4 +157,4 @@ def test_api_requires_power_limit_for_unknown_gpu(monkeypatch) -> None:
     response = client.post(
         "/v1/recommendations", json={"gpu_type": "unknown", "gpu_power_limit_w": 72},
     )
-    assert response.status_code == 200
+    assert response.status_code == 503  # past validation; no registry here

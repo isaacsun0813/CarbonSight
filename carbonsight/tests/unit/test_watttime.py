@@ -2,8 +2,16 @@
 
 from unittest.mock import Mock
 
+import httpx
 import pytest
-from carbonsight_core.watttime import SUPPORTED_MOER_UNIT, WattTimeClient, WattTimeError, assert_moer_units
+from carbonsight_core.config import Config
+from carbonsight_core.watttime import (
+    SUPPORTED_MOER_UNIT,
+    WattTimeAuthError,
+    WattTimeClient,
+    WattTimeError,
+    assert_moer_units,
+)
 
 
 class TestAssertMoerUnits:
@@ -54,3 +62,32 @@ def test_forecast_horizon_is_capped_at_the_client_boundary(monkeypatch):
     wt = WattTimeClient()
     wt.get_forecast("GRID", horizon_hours=120)
     assert request.call_args.kwargs["params"]["horizon_hours"] == 72
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (401, WattTimeAuthError), (403, WattTimeAuthError), ("timeout", WattTimeError),
+])
+def test_login_failures_are_typed_and_hide_the_password(failure, expected):
+    def handler(request):
+        if failure == "timeout":
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return httpx.Response(failure)
+
+    wt = WattTimeClient(Config(watttime_username="user", watttime_password="hunter2"))
+    with pytest.raises(expected) as excinfo:
+        wt.get_forecast("GRID", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert type(excinfo.value) is expected
+    assert "hunter2" not in str(excinfo.value)
+
+
+def test_forbidden_forecast_is_a_region_failure_not_a_login_failure():
+    def handler(request):
+        if request.url.path == "/v2/login":
+            return httpx.Response(200, json={"token": "t"})
+        return httpx.Response(403)
+
+    wt = WattTimeClient(Config(watttime_username="user", watttime_password="hunter2"))
+    with pytest.raises(WattTimeError) as excinfo:
+        wt.get_forecast("GRID", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    assert type(excinfo.value) is WattTimeError
+    assert str(excinfo.value) == "WattTime /v3/forecast failed: HTTP 403"

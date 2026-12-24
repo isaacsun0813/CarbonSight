@@ -105,10 +105,10 @@ flowchart TD
 
 1. Parse the YAML into a **`JobSpec`** (GPU, count, duration, cpus, memory).
 2. Load the registry JSON.
-3. Build an **`AwsRegionRankingService`** (registry + **`WattTimeClient`**). For each AWS region with a WattTime mapping it computes **`mapping_confidence`**, then **`JobCarbonEstimator.estimate_region`** → predicted kg CO₂ + rough USD cost. CLI and API both use the same service class.
-4. Sort by **lowest CO₂ first** (greenest at top).
-5. Apply **`--max-cost-premium`** — default is 0.2, meaning “only show me regions that aren’t more than ~20% pricier than the cheapest option in our table.” Stops the table from being dominated by ultra-green but absurdly expensive regions unless I widen the premium.
-6. Print the Rich table or `--json`.
+3. Build an **`AwsRegionRankingService`** (registry + **`WattTimeClient`**) and call **`rank`**. For each AWS region with a WattTime mapping it computes **`mapping_confidence`**, then **`JobCarbonEstimator.estimate_region`** → predicted kg CO₂ + rough USD cost. CLI and API both use the same service class.
+4. Drop regions without carbon data (`heuristics/missing_data.py`). CarbonSight never substitutes a default intensity. If no region has data, or WattTime rejects the login, stop with an error.
+5. Sort by **lowest CO₂ first** and apply **`--max-cost-premium`** (`heuristics/cost_ceiling.py`). Default 0.2 means “only show me regions that aren’t more than ~20% pricier than the cheapest option in our table.” Stops the table from being dominated by ultra-green but absurdly expensive regions unless I widen the premium.
+6. Print the Rich table or `--json`: `{"regions": [...], "excluded": [...]}`.
 
 Implementation: `carbonsight/apps/cli/carbonsight_cli/commands/advise.py`.
 
@@ -182,9 +182,9 @@ are resolved by region code. A region without a grid mapping can still win.
 Each real `run` or `train --launch` commits the baseline before ranking and
 attaches the chosen plan and terminal evidence to that run ID. Every launch
 attempt uses the task YAML read during validation. The ledger leaves planned
-carbon empty when the immediate ranking uses fallback grid intensity or the
+carbon empty when a pinned region launches without forecast data or the
 deadline plan lacks forecast coverage across all its active windows. Advice
-and launch output label missing forecast carbon unavailable (JSON uses null). The same ID
+and launch output label missing forecast carbon unknown (JSON uses null). The same ID
 links unmanaged clusters and run-specific Spot observations. Dry runs, no-exec,
 SkyPilot validation and smoke tests create no run row. A process loss can leave a
 planning or running record visible.
@@ -374,6 +374,7 @@ For each region-ranking request, we sample IT power **1000 times** (Monte Carlo)
 | Mapping drift / refresh | `.../mapping/validate.py`, `.../mapping/refresh.py` |
 | Preflight (quota, offerings, enabled regions) | `.../cloud/aws/` (`quota.py`, `availability.py`, `enabled_regions.py`) |
 | Region → grid JSON | `.../mapping/seed_registry.json` |
+| Ranking rules (missing data, cost ceiling) | `.../heuristics/` |
 | WattTime client / auth / retries | `.../watttime.py` |
 | Time-shift scheduling | `.../scheduler.py` |
 | Job planning (static + dynamic, finish-by) | `.../planning/` |

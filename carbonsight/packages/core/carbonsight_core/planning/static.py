@@ -22,7 +22,7 @@ from carbonsight_core.planning.utility import (
     calc_utility,
     carbon_rate_kg_per_hr,
     deadline_pressure,
-    estimate_window_carbon_kg,
+    forecast_window_carbon,
     parse_forecast_utc,
     progress_value,
 )
@@ -73,9 +73,7 @@ def enumerate_candidates(
                 continue
 
             t_finish = finish_time(t_s, job.duration_hours, constraints.cold_start_hours)
-            carbon_kg, moer_lb = estimate_window_carbon_kg(
-                job, sorted_pts, t_s, t_finish,
-            )
+            carbon_kg, moer_lb, carbon_complete = forecast_window_carbon(job, region, t_s, t_finish)
             remaining_time = (constraints.deadline_utc - t_s).total_seconds() / 3600.0
             theta = deadline_pressure(job.duration_hours, remaining_time)
             elapsed = (t_s - constraints.now_utc).total_seconds() / 3600.0
@@ -112,6 +110,7 @@ def enumerate_candidates(
                         finish_utc=t_finish,
                         cost_usd=cost_usd,
                         carbon_kg=carbon_kg,
+                        carbon_complete=carbon_complete,
                         utility=utility,
                         moer_lb_per_mwh=moer_lb,
                         migration_usd=migration_usd,

@@ -100,7 +100,7 @@ def train_cmd(
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
     max_cost_premium: float = typer.Option(
         0.20,
-        "--max-cost-premium",
+        "--max-cost-premium", min=0.0,
         help="Max extra cost vs cheapest region when choosing where to run.",
     ),
     gpu_util: float | None = typer.Option(

@@ -1,9 +1,9 @@
 """Core types per CarbonSight Technical Design: JobSpec, EstimateResult."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, computed_field, field_validator
 
 
 class JobSpec(BaseModel):
@@ -58,18 +58,38 @@ class EstimateResult(BaseModel):
         ..., description="(region_code, weight); weights sum to 1.0"
     )
     expected_cost_usd: float = 0.0
-    expected_co2_kg_mean: float = Field(
-        0.0, description="Mean IT operational CO2 estimate; facility overhead excluded",
+    expected_co2_kg_mean: float | None = Field(
+        None, description="Mean IT operational CO2 estimate; facility overhead excluded",
     )
-    expected_co2_kg_p10: float = Field(
-        0.0, description="P10 IT operational CO2 estimate; facility overhead excluded",
+    expected_co2_kg_p10: float | None = Field(
+        None, description="P10 IT operational CO2 estimate; facility overhead excluded",
     )
-    expected_co2_kg_p90: float = Field(
-        0.0, description="P90 IT operational CO2 estimate; facility overhead excluded",
+    expected_co2_kg_p90: float | None = Field(
+        None, description="P90 IT operational CO2 estimate; facility overhead excluded",
     )
-    carbon_available: bool = False
+    carbon_missing_reason: str | None = None
     mapping_confidence: float = Field(..., ge=0, le=1)
     notes: list[str] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def carbon_available(self) -> bool:
+        return self.expected_co2_kg_mean is not None
+
+
+class ExcludedRegion(BaseModel):
+    """A region left out of a ranking, and the rule that left it out."""
+
+    region: str
+    rule: Literal["preflight", "missing_data", "cost_ceiling"]
+    reason: str
+
+
+class RegionRanking(BaseModel):
+    """Ranked regions, greenest first, plus what was left out."""
+
+    regions: list[EstimateResult]
+    excluded: list[ExcludedRegion]
 
 
 class ActualRunResult(BaseModel):

@@ -26,6 +26,7 @@ from carbonsight_core.watttime import (
 from carbonsight_core.watttime import (
     MAX_FORECAST_HOURS,
     SUPPORTED_MOER_UNIT,
+    WattTimeAuthError,
     WattTimeClient,
     WattTimeError,
     assert_moer_units,
@@ -163,24 +164,19 @@ class JobCarbonEstimator:
         self,
         watttime_regions: list[tuple[str, float]],
         client: Any = None,
-    ) -> tuple[float, bool]:
+    ) -> float:
+        if not any(weight > 0 for _, weight in watttime_regions):
+            raise ValueError("missing WattTime mapping")
         total = 0.0
-        available = any(weight > 0 for _, weight in watttime_regions)
         for region, weight in watttime_regions:
             if weight == 0:
                 continue
-            try:
-                data = self._watt_time.get_forecast(region, horizon_hours=1, client=client)
-                value = float(data["data"][0]["value"])
-                if not isfinite(value):
-                    raise ValueError("invalid forecast value")
-            except WattTimeError:
-                raise
-            except Exception:
-                value = 400.0
-                available = False
+            data = self._watt_time.get_forecast(region, horizon_hours=1, client=client)
+            value = float(data["data"][0]["value"])
+            if not isfinite(value):
+                raise ValueError("invalid forecast value")
             total += weight * value
-        return total, available
+        return total
 
     def estimate_region(
         self,
@@ -200,29 +196,29 @@ class JobCarbonEstimator:
 
         Refuses to compute kg if WattTime units are not lbs_co2_per_mwh (unit gate).
         """
-        if moer_override is not None:
-            moer_lb = moer_override
-            carbon_available = isfinite(moer_override)
-        else:
-            try:
-                moer_lb, carbon_available = self._weighted_forecast_moer_lb_per_mwh(watttime_regions, None)
-            except WattTimeError as e:
-                if SUPPORTED_MOER_UNIT in str(e).lower() or "unit" in str(e).lower():
-                    raise
-                moer_lb = 400.0
-                carbon_available = False
-
         if energy_samples_mwh is None:
             energy_samples_mwh = self.sample_energy_mwh(job, rng)
         if not energy_samples_mwh:
             raise ValueError("energy_samples_mwh must not be empty")
-        samples_kg = sorted(
-            WattTimeClient.moer_lb_per_mwh_to_kg_co2(moer_lb, energy) for energy in energy_samples_mwh
-        )
-        n = len(samples_kg)
-        mean_kg = sum(samples_kg) / n
-        p10 = samples_kg[int(0.10 * n)]
-        p90 = samples_kg[int(0.90 * n)]
+
+        mean_kg = p10 = p90 = missing_reason = None
+        try:
+            moer_lb = (
+                moer_override if moer_override is not None
+                else self._weighted_forecast_moer_lb_per_mwh(watttime_regions, None)
+            )
+        except WattTimeAuthError:
+            raise
+        except (WattTimeError, ValueError, KeyError, IndexError, TypeError) as err:
+            missing_reason = str(err) or type(err).__name__
+        else:
+            samples_kg = sorted(
+                WattTimeClient.moer_lb_per_mwh_to_kg_co2(moer_lb, energy) for energy in energy_samples_mwh
+            )
+            n = len(samples_kg)
+            mean_kg = sum(samples_kg) / n
+            p10 = samples_kg[int(0.10 * n)]
+            p90 = samples_kg[int(0.90 * n)]
 
         cost = estimate_job_cost(
             job.gpu_type, job.gpu_count, job.duration_hours, cloud_region, use_spot=use_spot,
@@ -236,7 +232,7 @@ class JobCarbonEstimator:
             expected_co2_kg_mean=mean_kg,
             expected_co2_kg_p10=p10,
             expected_co2_kg_p90=p90,
-            carbon_available=carbon_available,
+            carbon_missing_reason=missing_reason,
             mapping_confidence=mapping_confidence,
             notes=list(cost.notes) + gpu_power_notes(job) + ([] if job.has_duration_estimate else ["estimate:one_hour_comparison; runtime unknown"]),
         )

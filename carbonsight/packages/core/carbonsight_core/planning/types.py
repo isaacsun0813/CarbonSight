@@ -90,6 +90,7 @@ class PlanCandidate:
     moer_lb_per_mwh: float
     migration_usd: float = 0.0
     notes: list[str] = field(default_factory=list)
+    carbon_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)

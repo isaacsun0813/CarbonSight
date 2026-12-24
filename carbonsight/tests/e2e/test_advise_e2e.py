@@ -73,8 +73,7 @@ def test_advise_live_watttime_full_pipeline(repo_root: Path) -> None:
     result = _run_advise_json(repo_root, fixture, env, timeout=120)
     assert result.returncode == 0, result.stderr + result.stdout
 
-    data: Any = json.loads(result.stdout.strip())
-    assert isinstance(data, list), data
+    data: Any = json.loads(result.stdout.strip())["regions"]
     assert len(data) >= 1, "expected at least one AWS region with mapping in seed registry"
 
     for row in data:

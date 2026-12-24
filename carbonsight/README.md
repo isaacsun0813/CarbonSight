@@ -128,6 +128,8 @@ Optional: `--gpu-util 0.72` or `--nvidia-smi` to anchor GPU power (see `examples
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
 | `carbonsight backtest run [--json]` | Synthetic MOER/price policy experiment |
 
+`advise --json` prints `{"regions": [...], "excluded": [...]}`. Regions are greenest first; each excluded entry has `region`, `rule` (`preflight`, `missing_data` or `cost_ceiling`) and `reason`. `advise` and `run` exit `1` when the WattTime login is rejected, when no region has carbon data, or when nothing is left to rank. A region pinned in the YAML can still launch without a forecast (carbon `unknown`) if there is no deadline or carbon budget.
+
 For an ordinary Spot job with flexible placement, CarbonSight gives SkyPilot up to five affordable AWS regions in estimated emissions order. An explicit AWS region limits placement to that region. CarbonSight rejects zone pins and user-supplied `ordered` or `any_of` alternatives before launching. For an explicit EC2 instance type, fresh placement scores can break emissions ties. A multi-region launch reports the planned estimate and omits the post-run estimate when the actual region is unknown. Deadline runs monitor attempts individually so the scheduler can reconsider the remaining time after a capacity rejection.
 
 ## API (optional)
@@ -138,7 +140,7 @@ uvicorn carbonsight_api.main:app --reload
 ```
 
 - `GET /health`
-- `POST /v1/recommendations` — same inputs as a `JobSpec` (see OpenAPI at `/docs`)
+- `POST /v1/recommendations` — same inputs as a `JobSpec` (see OpenAPI at `/docs`), returning the same object as `advise --json`; `503` for a missing registry, missing or rejected WattTime credentials, or no carbon data
 - `POST /v1/mappings/revalidate` — drift check against bundled registry (needs WattTime creds)
 
 Validate mappings (CI-friendly without creds):

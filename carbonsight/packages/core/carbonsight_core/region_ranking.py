@@ -6,12 +6,10 @@ quota, availability, and confidence rules stay in sync.
 Sequential WattTime calls: the client token cache is not thread-safe for parallel forecasts.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
-
-from httpx import HTTPError
 
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
@@ -23,13 +21,16 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
 from carbonsight_core.estimator.pricing import CostEstimate, estimate_job_cost
+from carbonsight_core.heuristics.base import RankingRequest, RegionPolicy
+from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
+from carbonsight_core.heuristics.missing_data import MissingDataPolicy
 from carbonsight_core.mapping.registry import (
     CloudRegionEntry,
     Registry,
     is_plannable_aws_region,
     mapping_confidence,
 )
-from carbonsight_core.models import EstimateResult, JobSpec
+from carbonsight_core.models import EstimateResult, ExcludedRegion, JobSpec, RegionRanking
 from carbonsight_core.watttime import WattTimeClient, WattTimeError
 
 IMMEDIATE_BASELINE_POLICY = "immediate_ondemand_v1"
@@ -62,6 +63,7 @@ class AwsRegionRankingService:
         "_availability_checker",
         "_enabled_regions_provider",
         "_estimator",
+        "_policies",
     )
 
     def __init__(
@@ -72,12 +74,32 @@ class AwsRegionRankingService:
         quota_checker: QuotaChecker | None = None,
         availability_checker: InstanceAvailabilityChecker | None = None,
         enabled_regions_provider: EnabledRegionsProvider | None = None,
+        policies: Sequence[RegionPolicy] = (MissingDataPolicy(), CostCeilingPolicy()),
     ) -> None:
+        self._policies = policies
         self._registry = registry
         self._quota_checker = quota_checker
         self._availability_checker = availability_checker
         self._enabled_regions_provider = enabled_regions_provider
         self._estimator = JobCarbonEstimator(watt_time)
+
+    def rank(
+        self, job: JobSpec, request: RankingRequest, *, use_spot: bool = False,
+    ) -> RegionRanking:
+        """Estimate every eligible region, then apply the policies in order."""
+        excluded: list[ExcludedRegion] = []
+        rows = self.collect_estimates(
+            job,
+            use_spot=use_spot,
+            region_pin=request.region_pin,
+            on_region_skip=lambda region, reason: excluded.append(
+                ExcludedRegion(region=region, rule="preflight", reason=reason)
+            ),
+        )
+        for policy in self._policies:
+            rows, dropped = policy.apply(rows, request)
+            excluded += dropped
+        return RegionRanking(regions=rows, excluded=excluded)
 
     def collect_estimates(
         self,
@@ -86,7 +108,6 @@ class AwsRegionRankingService:
         use_spot: bool = False,
         region_pin: str | None = None,
         on_region_skip: Callable[[str, str], None] | None = None,
-        on_estimate_error: Callable[[str, BaseException], None] | None = None,
     ) -> list[EstimateResult]:
         """
         One pass over registry: optional enabled-region, quota, availability filters, then estimate.
@@ -99,23 +120,19 @@ class AwsRegionRankingService:
             conf = mapping_confidence(
                 entry.s_source, entry.s_geo, entry.s_wt_stability, entry.s_recency
             )
-            try:
-                if energy_samples_mwh is None:
-                    energy_samples_mwh = self._estimator.sample_energy_mwh(job)
-                estimates.append(
-                    self._estimator.estimate_region(
-                        job,
-                        entry.provider,
-                        entry.region_code,
-                        entry.wt_regions,
-                        conf,
-                        use_spot=use_spot,
-                        energy_samples_mwh=energy_samples_mwh,
-                    )
+            if energy_samples_mwh is None:
+                energy_samples_mwh = self._estimator.sample_energy_mwh(job)
+            estimates.append(
+                self._estimator.estimate_region(
+                    job,
+                    entry.provider,
+                    entry.region_code,
+                    entry.wt_regions,
+                    conf,
+                    use_spot=use_spot,
+                    energy_samples_mwh=energy_samples_mwh,
                 )
-            except Exception as err:
-                if on_estimate_error is not None:
-                    on_estimate_error(entry.region_code, err)
+            )
         return estimates
 
     def immediate_on_demand_baseline(
@@ -151,7 +168,7 @@ class AwsRegionRankingService:
             forecast = self._estimator.capture_forecast(entry.wt_regions, start, end)
             if job.has_duration_estimate:
                 carbon = self._estimator.forecast_window_carbon(job, forecast, start, end)
-        except (HTTPError, WattTimeError, ValueError, KeyError, TypeError, OverflowError):
+        except (WattTimeError, ValueError, KeyError, TypeError, OverflowError):
             detail = "baseline forecast unavailable or incomplete"
         return ImmediateBaseline(
             start, region=entry.region_code, instance_type=spec.instance_type, hourly_usd=price.usd,
@@ -207,78 +224,3 @@ class AwsRegionRankingService:
             if not offering.available:
                 return offering.reason
         return None
-
-    @staticmethod
-    def rank_greenest_first_then_cost_ceiling(
-        estimates: list[EstimateResult],
-        max_cost_premium: float,
-    ) -> tuple[list[EstimateResult], float, float]:
-        """
-        Sort by lowest mean CO₂; keep regions with cost <= (1 + premium) * cheapest.
-
-        If none qualify, return the single greenest row so output is never empty when `estimates` is non-empty.
-
-        Returns ``(visible_rows, min_cost_usd, cost_ceiling_usd)``.
-        """
-        if not estimates:
-            return [], 0.0, 0.0
-        sorted_by_co2 = sorted(estimates, key=lambda r: r.expected_co2_kg_mean)
-        min_cost = min(r.expected_cost_usd for r in sorted_by_co2)
-        cost_ceiling = min_cost * (1 + max_cost_premium)
-        affordable = [r for r in sorted_by_co2 if r.expected_cost_usd <= cost_ceiling]
-        visible = affordable if affordable else sorted_by_co2[:1]
-        return visible, min_cost, cost_ceiling
-
-    @staticmethod
-    def pick_best_region_for_launch(
-        estimates: list[EstimateResult],
-        max_cost_premium: float,
-    ) -> EstimateResult | None:
-        """Greenest region within cost premium; None if ``estimates`` is empty."""
-        visible, _, _ = AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(
-            estimates, max_cost_premium
-        )
-        return visible[0] if visible else None
-
-
-def collect_aws_region_estimates(
-    job: JobSpec,
-    registry: Registry,
-    watt_time: WattTimeClient,
-    *,
-    use_spot: bool = False,
-    quota_checker: QuotaChecker | None = None,
-    availability_checker: InstanceAvailabilityChecker | None = None,
-    enabled_regions_provider: EnabledRegionsProvider | None = None,
-    on_region_skip: Callable[[str, str], None] | None = None,
-    on_estimate_error: Callable[[str, BaseException], None] | None = None,
-) -> list[EstimateResult]:
-    """Backward-compatible wrapper around :meth:`AwsRegionRankingService.collect_estimates`."""
-    return AwsRegionRankingService(
-        registry,
-        watt_time,
-        quota_checker=quota_checker,
-        availability_checker=availability_checker,
-        enabled_regions_provider=enabled_regions_provider,
-    ).collect_estimates(
-        job,
-        use_spot=use_spot,
-        on_region_skip=on_region_skip,
-        on_estimate_error=on_estimate_error,
-    )
-
-
-def rank_greenest_first_then_cost_ceiling(
-    estimates: list[EstimateResult],
-    max_cost_premium: float,
-) -> tuple[list[EstimateResult], float, float]:
-    """Delegate to :meth:`AwsRegionRankingService.rank_greenest_first_then_cost_ceiling`."""
-    return AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(estimates, max_cost_premium)
-
-
-def pick_best_region_for_launch(
-    estimates: list[EstimateResult],
-    max_cost_premium: float,
-) -> EstimateResult | None:
-    """Delegate to :meth:`AwsRegionRankingService.pick_best_region_for_launch`."""
-    return AwsRegionRankingService.pick_best_region_for_launch(estimates, max_cost_premium)

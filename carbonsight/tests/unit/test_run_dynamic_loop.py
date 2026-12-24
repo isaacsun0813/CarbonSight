@@ -110,6 +110,7 @@ def _regions() -> list[RegionPlanInput]:
         RegionPlanInput(
             cloud_region=REGION,
             watttime_regions=[("PACW", 1.0)],
+            forecast_period_seconds=3600,
             forecast_points=[
                 {"point_time": (T0 + timedelta(hours=i)).isoformat(), "value": 200.0}
                 for i in range(48)

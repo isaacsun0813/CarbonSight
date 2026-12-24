@@ -184,7 +184,7 @@ class TestMaxCostPremiumCLI:
             capture_output=True, text=True, cwd=self.root, env=self.env, timeout=timeout,
         )
         assert result.returncode == 0, result.stderr
-        return json.loads(result.stdout)
+        return json.loads(result.stdout)["regions"]
 
     def test_returns_list_of_results(self) -> None:
         results = self._run_advise([])

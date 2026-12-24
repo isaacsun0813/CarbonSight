@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import typer
+from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeClient
 from rich.console import Console
@@ -14,6 +15,7 @@ from carbonsight_cli.commands.job_setup import (
     load_config,
     load_job_spec,
     load_registry,
+    rank_or_exit,
     resolve_registry_file,
 )
 
@@ -45,32 +47,17 @@ def run_advise(
     watt_time = WattTimeClient(config)
     ranking = AwsRegionRankingService(reg, watt_time)
 
-    def _warn_estimate(region_code: str, err: BaseException) -> None:
-        typer.echo(f"Warning: {region_code}: {err}", err=True)
-
-    all_estimates = ranking.collect_estimates(job, use_spot=use_spot, on_estimate_error=_warn_estimate)
-
-    if not all_estimates:
-        if json_out:
-            typer.echo("[]")
-        else:
-            typer.echo("No regions returned (check WattTime credentials and registry).")
-        return
-
-    visible, min_cost, cost_ceiling = AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(
-        all_estimates, max_cost_premium
-    )
+    request = RankingRequest(max_cost_premium=max_cost_premium)
+    result = rank_or_exit(ranking, job, request, use_spot=use_spot)
+    if not result.regions:
+        typer.echo("No regions returned (check the registry).", err=True)
+        raise typer.Exit(1)
 
     if json_out:
-        rows = []
-        for estimate in visible:
-            row = estimate.model_dump(mode="json")
-            if not estimate.carbon_available:
-                row.update(expected_co2_kg_mean=None, expected_co2_kg_p10=None, expected_co2_kg_p90=None)
-            rows.append(row)
-        typer.echo(json.dumps(rows, indent=2))
+        typer.echo(json.dumps(result.model_dump(mode="json"), indent=2))
         return
 
+    min_cost = min(row.expected_cost_usd for row in result.regions)
     premium_pct = int(max_cost_premium * 100)
     table = Table(title=f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})")
     table.add_column("Region", style="cyan")
@@ -79,19 +66,19 @@ def run_advise(
     table.add_column("Cost (USD)" if job.has_duration_estimate else "Cost (USD/h)", justify="right")
     table.add_column("vs cheapest", justify="right")
     table.add_column("Confidence", justify="right")
-    for row in visible:
+    for row in result.regions:
         premium = (row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0
         table.add_row(
             f"{row.cloud}/{row.cloud_region}",
-            f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unavailable",
-            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unavailable",
+            f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unknown",
+            f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unknown",
             f"${row.expected_cost_usd:.2f}",
             f"+{premium:.0f}%",
             f"{row.mapping_confidence:.2f}",
         )
     Console().print(table)
 
-    hidden = len(all_estimates) - len(visible)
+    hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
     if hidden:
         typer.echo(
             f"  {hidden} region(s) hidden — too expensive vs cheapest. Use --max-cost-premium to widen."
@@ -99,7 +86,7 @@ def run_advise(
     if explain:
         typer.echo(
             f"  Green rank: IT operational CO2 (live WattTime data; facility overhead excluded). "
-            f"Cost ceiling: ${cost_ceiling:.2f} (+{premium_pct}% above cheapest)."
+            f"Cost ceiling: ${request.cost_ceiling_usd(min_cost):.2f} (+{premium_pct}% above cheapest)."
         )
 
 
@@ -109,7 +96,7 @@ def advise(
     json_out: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
     max_cost_premium: float = typer.Option(
-        0.20, "--max-cost-premium",
+        0.20, "--max-cost-premium", min=0.0,
         help=(
             "How much extra cost (as a fraction) you'll tolerate for a greener region. "
             "Default 0.20 = up to 20%% above the cheapest region. "

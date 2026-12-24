@@ -13,16 +13,14 @@ YAML file → JobSpec (GPU, duration, etc.)
                 ↓
 Registry (region list + WattTime mappings)
                 ↓
-AwsRegionRankingService(registry, WattTime).collect_estimates(job) → list[EstimateResult]
-                ↓
-AwsRegionRankingService.rank_greenest_first_then_cost_ceiling(..., max_cost_premium)
+AwsRegionRankingService(registry, WattTime).rank(job, RankingRequest(...)) → RegionRanking
                 ↓
 Table or JSON
 ```
 
 - **JobSpec**: what you're running (GPU type/count, duration). Comes from the YAML.
 - **Registry**: list of cloud regions and their WattTime grid mappings. Loaded from JSON.
-- **`AwsRegionRankingService`**: shared orchestration (CLI + API); per region uses **`JobCarbonEstimator.estimate_region`** → one **`EstimateResult`** each. Module functions **`collect_aws_region_estimates`** / **`rank_greenest_first_then_cost_ceiling`** still delegate to the class for callers that prefer functions.
+- **`AwsRegionRankingService`**: shared orchestration (CLI + API); per region uses **`JobCarbonEstimator.estimate_region`** → one **`EstimateResult`** each.
 - **EstimateResult**: one row (region, CO₂ mean/p10/p90, confidence).
 
 ---
@@ -68,19 +66,19 @@ Table or JSON
   If default path doesn't exist, try CWD-relative candidates. Using `next((c for c in candidates if c.exists()), None)` is a clear, one-expression way to pick the first existing path. **Best practice**: one obvious way to express “first match”; avoid manual loop + break when a comprehension or `next()` fits.
 
 - **Credentials check**  
-  If WattTime env vars are missing, return early: `[]` for `--json`, else a human message. **Best practice**: don’t make API calls when you know they’ll fail; keep JSON output consistent (empty list) for scripts.
+  If WattTime env vars are missing, print one message and exit 1. **Best practice**: don’t make API calls when you know they’ll fail.
 
 - **Orchestration**  
-  **`AwsRegionRankingService.collect_estimates`** filters AWS entries with WattTime mappings, scores **`mapping_confidence`**, and uses **`JobCarbonEstimator`** for each row. **Best practice**: one service class shared by CLI and API.
+  **`AwsRegionRankingService.rank`** estimates every AWS entry with a WattTime mapping, scores **`mapping_confidence`**, and uses **`JobCarbonEstimator`** for each row. **Best practice**: one service class shared by CLI and API.
 
-- **Ranking / cost ceiling**  
-  **`AwsRegionRankingService.rank_greenest_first_then_cost_ceiling`** (static) applies `max_cost_premium` then sorts by CO₂ mean. **Best practice**: pure ranking logic stays easy to unit test.
+- **Ranking rules**  
+  `rank` applies the policies in `carbonsight_core/heuristics/`: **`MissingDataPolicy`** drops regions without carbon data, then **`CostCeilingPolicy`** sorts by CO₂ mean and applies `max_cost_premium`. **Best practice**: pure ranking logic stays easy to unit test.
 
-- **Per-region errors**  
-  Optional `on_estimate_error` logs without aborting the whole run. **Best practice**: use `err=True` for stderr so JSON on stdout stays parseable.
+- **Skipped regions**  
+  Each one is in `excluded` with its rule and reason, and is printed to stderr so JSON on stdout stays parseable. A rejected login or no carbon data at all exits 1.
 
 - **Output**  
-  JSON: one `json.dumps` over a list of `model_dump(mode="json")`. Table: build once, print once. **Best practice**: lazy-import Rich only when not `--json` to keep JSON path fast and avoid pulling in Rich for scripted use; alternatively, top-level import is simpler and more conventional.
+  JSON: one `json.dumps` of `RegionRanking.model_dump(mode="json")`. Table: build once, print once. **Best practice**: lazy-import Rich only when not `--json` to keep JSON path fast and avoid pulling in Rich for scripted use; alternatively, top-level import is simpler and more conventional.
 
 ---
 
