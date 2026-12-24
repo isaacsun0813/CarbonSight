@@ -16,7 +16,7 @@ Pushing a `v*` tag runs [`release.yml`](../.github/workflows/release.yml). A pre
 1. Set `version` in `carbonsight/pyproject.toml` (the first release candidate is `1.0.0rc1`).
 2. In [`CHANGELOG.md`](../CHANGELOG.md), rename "Unreleased" to the version and date. A release candidate can stay under "Unreleased".
 3. For a final release, every shipped mapping needs a current verification date. Check with `carbonsight mappings validate --strict`.
-4. Merge to `main` with CI passing.
+4. Merge to `main` with CI passing. Before a final release, run the [live end-to-end test runbook](E2E_RUNBOOK.md) on the release candidate.
 5. Tag that commit and push the tag:
 
    ```bash
