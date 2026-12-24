@@ -1,7 +1,5 @@
 """POST /v1/recommendations -> ranked list (same rules as CLI advise)."""
 
-from pathlib import Path
-
 from carbonsight_core.cloud.aws.gpu_catalog import require_aws_shape
 from carbonsight_core.config import Config
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
@@ -11,8 +9,10 @@ from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+
+from carbonsight_api.deps import get_registry
 
 router = APIRouter()
 
@@ -36,7 +36,9 @@ class RecommendationRequest(BaseModel):
 
 
 @router.post("/recommendations")
-def post_recommendations(req: RecommendationRequest, request: Request) -> dict:
+def post_recommendations(
+    req: RecommendationRequest, reg: Registry = Depends(get_registry),
+) -> dict:
     """Rank regions greenest-first, filtered by cost premium vs cheapest (matches `carbonsight advise`)."""
     job = JobSpec(
         gpu_type=req.gpu_type,
@@ -52,12 +54,6 @@ def post_recommendations(req: RecommendationRequest, request: Request) -> dict:
         gpu_power_limit_w(job)
     except ValueError as err:
         raise HTTPException(status_code=422, detail=str(err)) from err
-    rpath: Path | None = getattr(request.app.state, "registry_path", None)
-    if not rpath or not rpath.exists():
-        raise HTTPException(status_code=503, detail="Mapping registry not found.")
-
-    reg = Registry()
-    reg.load_json(rpath)
     config = Config.from_env()
     if not config.watttime_username or not config.watttime_password:
         raise HTTPException(status_code=503, detail="Set WATTTIME_USERNAME and WATTTIME_PASSWORD.")

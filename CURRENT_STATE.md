@@ -27,7 +27,7 @@ Key behavior from the code:
 
 - **Ranking policy**: sort by lowest `expected_co2_kg_mean`, then apply a **cost ceiling** based on `--max-cost-premium` vs the cheapest region.
 - **GPU utilization**: fix `JobSpec.gpu_utilization` via `--gpu-util 0..1` or `--nvidia-smi` on `advise`/`run`/`train` (otherwise power model samples 0.6–0.9).
-- **Registry required**: the CLI loads a mapping registry JSON (defaults to a seeded file if present).
+- **Registry required**: the CLI loads a mapping registry JSON (defaults to the seeded file shipped in the package).
 - **AWS pricing**: live prices for your account by default when boto3 finds credentials, otherwise the packaged, dated copy of AWS's public price list (`--static-pricing` or `CARBONSIGHT_LIVE_AWS_PRICING=0` forces it). Output names the source and date. Public list prices only: no private discounts, Savings Plans or credits. IAM: `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory`, `ec2:DescribeRegions`.
 - **Credentials and carbon data required**: without WattTime credentials, with a rejected login, or when no region has a forecast, the CLI prints one error and exits 1. A region without a forecast is left out; only a region pinned in the YAML can still launch (`run`, no deadline, no carbon budget), with carbon shown as `unknown`.
 
@@ -110,7 +110,7 @@ Relevant code:
 - **Input**: mapping registry JSON (default seeded file, or `--registry`); requires WattTime credentials
 - **Behavior**: calls `region-from-loc` per site, rebuilds `wt_regions` (including mixtures), sets `last_verified_at` on each site that resolves
 - **Default**: dry-run (prints per-region diffs only)
-- **`--write`**: persist JSON to `--registry` path or `--out` (refuses to overwrite bundled `seed_registry.json` without `--out`)
+- **`--write`**: persist JSON to `--registry` path or `--out` (refuses to overwrite the bundled `seed_registry.json`)
 
 Relevant code:
 
@@ -125,7 +125,7 @@ The API mirrors the CLI “advise” flow and exposes minimal endpoints.
   - `uvicorn carbonsight_api.main:app --reload`
 - **Endpoints**:
   - `GET /health`
-  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for a missing registry, missing or rejected WattTime credentials, or no carbon data)
+  - `POST /v1/recommendations`: ranks regions like `carbonsight advise` and returns `{"regions": [...], "excluded": [...], "forecast_window": {...}}` (`503` for missing or rejected WattTime credentials, or no carbon data)
   - `GET /v1/regions`: returns regions from the registry plus confidence + WattTime mixture weights
   - `POST /v1/mappings/revalidate`: runs mapping drift validation (same core as CLI `mappings validate`); returns JSON with `status` (`ok` / `drift`); `503` without WattTime creds
   - `POST /v1/runs` / `GET /v1/runs/{run_id}`: in-memory “runs store” (no Postgres wired yet)

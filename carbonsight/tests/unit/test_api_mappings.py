@@ -6,7 +6,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from carbonsight_api.deps import get_registry
 from carbonsight_api.main import app
+from carbonsight_core.mapping.registry import Registry
 from fastapi.testclient import TestClient
 
 
@@ -55,7 +57,9 @@ class TestApiMappingsRevalidate:
             with pytest.MonkeyPatch.context() as mp:
                 mp.setenv("WATTTIME_USERNAME", "u")
                 mp.setenv("WATTTIME_PASSWORD", "p")
-                app.state.registry_path = reg_path
+                registry = Registry()
+                registry.load_json(reg_path)
+                mp.setitem(app.dependency_overrides, get_registry, lambda: registry)
                 client = TestClient(app)
                 response = client.post("/v1/mappings/revalidate")
                 assert response.status_code == 200
@@ -77,7 +81,9 @@ class TestApiMappingsRevalidate:
             with pytest.MonkeyPatch.context() as mp:
                 mp.setenv("WATTTIME_USERNAME", "u")
                 mp.setenv("WATTTIME_PASSWORD", "p")
-                app.state.registry_path = reg_path
+                registry = Registry()
+                registry.load_json(reg_path)
+                mp.setitem(app.dependency_overrides, get_registry, lambda: registry)
                 client = TestClient(app)
                 response = client.post("/v1/mappings/revalidate")
                 assert response.status_code == 200

@@ -90,18 +90,15 @@ def test_bad_login_stops_after_one_attempt():
 
 
 @pytest.mark.parametrize(("case", "status"), [
-    ("ok", 200), ("no_registry", 503), ("no_credentials", 503), ("bad_login", 503), ("no_data", 503),
+    ("ok", 200), ("no_credentials", 503), ("bad_login", 503), ("no_data", 503),
 ])
-def test_api_reports_missing_data(monkeypatch, tmp_path, case, status):
+def test_api_reports_missing_data(monkeypatch, case, status):
+    from carbonsight_api.deps import get_registry
     from carbonsight_api.main import app
     from carbonsight_api.routes import recommendations
     from fastapi.testclient import TestClient
 
-    path = tmp_path / "registry.json"
-    path.write_text("{}")
-    monkeypatch.setattr(app.state, "registry_path", None if case == "no_registry" else path, raising=False)
-    monkeypatch.setattr(recommendations, "Registry", _registry)
-    monkeypatch.setattr(Registry, "load_json", lambda *a: None)
+    monkeypatch.setitem(app.dependency_overrides, get_registry, _registry)
     user = "" if case == "no_credentials" else "user"
     monkeypatch.setattr(
         recommendations.Config, "from_env",

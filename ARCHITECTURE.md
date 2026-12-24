@@ -379,7 +379,7 @@ These are public list prices. Private discounts, Savings Plans and credits are n
 | AWS shared boto plumbing | `.../cloud/aws/base.py` |
 | Mapping drift / refresh | `.../mapping/validate.py`, `.../mapping/refresh.py` |
 | Preflight (quota, offerings, enabled regions) | `.../cloud/aws/` (`quota.py`, `availability.py`, `enabled_regions.py`) |
-| Region → grid JSON | `.../mapping/seed_registry.json` |
+| Region → grid JSON (packaged default) | `.../mapping/seed_registry.json` |
 | Ranking rules (missing data, cost ceiling) | `.../heuristics/` |
 | WattTime client / auth / retries | `.../watttime.py` |
 | Time-shift scheduling | `.../scheduler.py` |

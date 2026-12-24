@@ -1,5 +1,7 @@
 """CarbonSight CLI entrypoint."""
 
+from importlib.metadata import version
+
 import typer
 
 from carbonsight_cli.commands import (
@@ -14,6 +16,21 @@ from carbonsight_cli.commands import (
 )
 
 app = typer.Typer(name="carbonsight", help="Greenest cloud advisor and launcher (WattTime + SkyPilot)")
+
+def _print_version(requested: bool) -> None:
+    if requested:
+        typer.echo(f"carbonsight {version('carbonsight')}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _global_options(
+    show_version: bool = typer.Option(
+        False, "--version", callback=_print_version, is_eager=True, help="Show the version and exit.",
+    ),
+) -> None:
+    pass
+
 
 app.command("advise")(advise.advise)
 app.command("plan-static")(plan_static.plan_static_cmd)

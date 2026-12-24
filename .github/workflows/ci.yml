@@ -29,3 +29,28 @@ jobs:
 
       - name: Pytest
         run: pytest tests/unit tests/e2e -q
+
+  package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build sdist and wheel
+        run: |
+          pip install build
+          python -m build --outdir "$RUNNER_TEMP/dist" carbonsight
+
+      - name: Run the installed wheel outside the checkout
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP"/venv/bin/pip install "$RUNNER_TEMP"/dist/*.whl
+          cd "$RUNNER_TEMP"
+          unset PYTHONPATH
+          venv/bin/carbonsight --version
+          venv/bin/python "$GITHUB_WORKSPACE/carbonsight/tests/package/stubbed_advise.py"
