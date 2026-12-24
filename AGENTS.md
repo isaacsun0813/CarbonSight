@@ -8,9 +8,9 @@ Read this before making non-trivial changes. The goal is a **small, correct pipe
 
 | Order | What | Why |
 |--------|------|-----|
-| 1 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | What the product does, data flow, terminology (MOER, PUE), known limitations. |
+| 1 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | What the product does, data flow, file map, known limitations. |
 | 2 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Setup, tests, PR expectations. |
-| 3 | [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) | Phased scope and testing intent (when present). |
+| 3 | [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) | How the estimates are worked out. |
 | 4 | `carbonsight/packages/core/carbonsight_core/` | Domain logic must live here. |
 
 If docs and code disagree, **fix the doc or the code in the same PR**—do not leave them diverged.
@@ -31,7 +31,7 @@ If docs and code disagree, **fix the doc or the code in the same PR**—do not l
 
 **Changes should be minimal.** Touch only what the task needs. No drive-by refactors, no “cleanup” in unrelated files, no new markdown files unless the user asked for documentation.
 
-**Tests.** Prefer extending existing tests in `carbonsight/tests/`. New behavior should have a test when it’s easy to pin (pure math, parsing, ranking invariants). Follow the repo’s pytest layout and `PYTHONPATH` conventions documented in `ARCHITECTURE.md`.
+**Tests.** Prefer extending existing tests in `carbonsight/tests/`. New behavior should have a test when it’s easy to pin (pure math, parsing, ranking invariants). Follow the repo’s pytest layout.
 
 **Honesty in outputs.** This tool estimates **operational electricity carbon** from marginal grid signals—it is not certified LCA, offsets, or compliance-grade without more work. Do not imply certification in copy or defaults.
 
@@ -53,34 +53,7 @@ If docs and code disagree, **fix the doc or the code in the same PR**—do not l
 
 ---
 
-## 5. Path to the first paying user (product, not code)
-
-Paying users usually buy **outcomes and trust**, not repository elegance.
-
-**Ideal first buyer profile.** A team that already runs **GPU training on AWS** (or will), cares about **sustainability reporting or brand**, and has **budget for tools or infra**—e.g. ML platform, FinOps, or a startup with a public climate story.
-
-**First wedge (keep scope narrow).**
-
-1. **CLI + YAML** they can run in minutes (`advise`, then optional `run` with SkyPilot)—proof of value without your hosted infra.
-2. **One honest page**: what you estimate (marginal grid MOER + power model), what you don’t (network, embodied hardware, compliance), and how to interpret bands.
-3. **Credibility**: link methodology to WattTime; show example output; invite technical questions.
-
-**What to charge for (examples).**
-
-- **Support / setup** for their registry and CI (“greenest region” in a pipeline).
-- **Team license** or **annual** for priority support and updates.
-- Later: **hosted API** or **org dashboard** if you want recurring SaaS—only after someone pays for the core story.
-
-**GTM that fits this codebase.**
-
-- Publish the repo, a **short README** demo, and a **contact** (email or form) for teams wanting help integrating.
-- Talk to **ML infra and platform** folks (Slack communities, SkyPilot/AWS ML circles), not generic “ESG software” buyers first—they move faster and understand the limits.
-
-Agents should **not** invent pricing promises or compliance claims in code or user-facing strings unless product owners explicitly add them.
-
----
-
-## 6. Checklist before you finish a change
+## 5. Checklist before you finish a change
 
 - [ ] Core logic stays in `carbonsight_core` with boundaries respected.
 - [ ] No duplicated ranking/carbon paths between CLI and API.

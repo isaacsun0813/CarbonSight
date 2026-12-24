@@ -22,7 +22,11 @@ from carbonsight_core.hosted import (
 )
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient, WattTimeError
 
-LAUNCH_INSTALL = 'pip install "carbonsight[launch]"'
+# By URL: there is no PyPI release, and someone else could register the name.
+LAUNCH_INSTALL = (
+    'pip install "carbonsight[launch] @ '
+    'git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"'
+)
 
 
 @dataclass(frozen=True, slots=True)

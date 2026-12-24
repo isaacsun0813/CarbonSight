@@ -4,7 +4,7 @@
 
 ## Steps
 
-1. Install: `pip install carbonsight`. To launch later: `pip install "carbonsight[launch]"`.
+1. Install (there is no PyPI release yet): `pip install "git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"`. To launch later: `pip install "carbonsight[launch] @ git+https://github.com/isaacsun0813/CarbonSight.git#subdirectory=carbonsight"`.
 2. Check: `carbonsight setup --check --json`. It changes nothing.
 3. For each check whose `status` is not `ok`, apply its `fix`. Ask the user for account details; never put a password in a command flag or in a file you commit.
 4. Rank regions: `carbonsight advise --yaml job.yaml --json`.

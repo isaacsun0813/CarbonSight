@@ -69,6 +69,7 @@ jobs:
           cd "$RUNNER_TEMP"
           unset PYTHONPATH
           venv/bin/carbonsight --version
+          venv/bin/carbonsight demo
           venv/bin/python "$GITHUB_WORKSPACE/carbonsight/tests/package/stubbed_advise.py"
 
       # release.yml publishes these files, so they are the ones that were run above.

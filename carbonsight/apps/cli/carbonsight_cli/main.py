@@ -7,6 +7,7 @@ import typer
 from carbonsight_cli.commands import (
     advise,
     dashboard,
+    demo,
     history,
     mappings,
     plan_static,
@@ -37,6 +38,7 @@ def _global_options(
     pass
 
 
+app.command("demo")(demo.demo)
 app.command("setup")(setup.setup_cmd)
 app.command("advise")(advise.advise)
 app.command("plan-static")(plan_static.plan_static_cmd)

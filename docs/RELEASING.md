@@ -41,6 +41,15 @@ Pushing a `v*` tag runs [`release.yml`](../.github/workflows/release.yml). A pre
    carbonsight --version
    ```
 
+## After the first final release
+
+Switch these from the `git+https` install line to the PyPI name:
+
+- `README.md` and `carbonsight/README.md`
+- `carbonsight/apps/cli/carbonsight_cli/AGENT_GUIDE.md`
+- `LAUNCH_INSTALL` in `carbonsight/apps/cli/carbonsight_cli/setup_checks.py`
+- The `launch` extra entry in `CHANGELOG.md`
+
 ## Withdrawing a release
 
 On PyPI, open the project, then **Manage → Releases → Options → Yank**, and give a reason. Installs that pin that exact version still work; other installs skip it. PyPI never lets a version number be uploaded again, so fix the problem and release the next one.

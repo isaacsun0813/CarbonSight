@@ -93,6 +93,7 @@ from carbonsight_cli.commands.job_setup import (
     strip_carbonsight_only_yaml_keys,
     uses_hosted_rankings,
 )
+from carbonsight_cli.setup_checks import LAUNCH_INSTALL
 
 MAX_ORDINARY_SPOT_REGIONS = 5
 
@@ -161,7 +162,7 @@ def patch_sky_yaml_with_cloud_region(
 def _require_sky_cli() -> None:
     if shutil.which("sky") is None or subprocess.run(["sky", "--version"], capture_output=True).returncode != 0:
         typer.echo(
-            'SkyPilot not found. Install it with: pip install "carbonsight[launch]"',
+            f"SkyPilot not found. Install it with: {LAUNCH_INSTALL}",
             err=True,
         )
         raise typer.Exit(1)
@@ -1362,7 +1363,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         )
         raise typer.Exit(1)
     if not options.skip_preflight and not HAS_BOTO:
-        typer.echo('Warning: AWS quota and region checks skipped: install "carbonsight[launch]".', err=True)
+        typer.echo(f"Warning: AWS quota and region checks skipped. Run: {LAUNCH_INSTALL}", err=True)
 
     quota_checker = QuotaChecker() if not options.skip_preflight else None
     availability_checker = InstanceAvailabilityChecker(config) if not options.skip_preflight else None
