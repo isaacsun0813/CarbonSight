@@ -1,7 +1,6 @@
 """EC2 instance type offerings preflight."""
 
 from carbonsight_core.cloud.aws.base import HAS_BOTO, BaseAWSProvider, ClientError
-from carbonsight_core.cloud.aws.gpu_catalog import aws_gpu_instance_spec
 from carbonsight_core.cloud.base import AvailabilityResult
 from carbonsight_core.config import Config
 
@@ -20,31 +19,17 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
     ) -> None:
         super().__init__(config, cache_ttl_seconds=cache_ttl_seconds)
 
-    def check_instance_offering(self, region: str, gpu_type: str) -> AvailabilityResult:
+    def check_instance_offering(self, region: str, instance_type: str) -> AvailabilityResult:
         """
         Return AvailabilityResult: available=True if instance type is offered in region.
 
-        Unknown GPU types and API errors fail open (available=True).
+        API errors fail open (available=True).
         """
-        normalized_gpu = gpu_type.strip().upper().split(":")[0].split("-")[0]
-        spec = aws_gpu_instance_spec(gpu_type)
-
-        if spec is None:
-            return AvailabilityResult(
-                region=region,
-                available=True,
-                instance_type="",
-                gpu_type=normalized_gpu,
-                reason="unknown GPU type; skipping availability check",
-            )
-        instance_type = spec.instance_type
-
         if not HAS_BOTO:
             return AvailabilityResult(
                 region=region,
                 available=True,
                 instance_type=instance_type,
-                gpu_type=normalized_gpu,
                 reason="boto3 not installed; skipping availability check",
             )
 
@@ -56,13 +41,11 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
                     region=region,
                     available=True,
                     instance_type=instance_type,
-                    gpu_type=normalized_gpu,
                 )
             return AvailabilityResult(
                 region=region,
                 available=False,
                 instance_type=instance_type,
-                gpu_type=normalized_gpu,
                 reason=f"{instance_type} not offered in {region} (cached)",
             )
 
@@ -81,13 +64,11 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
                     region=region,
                     available=True,
                     instance_type=instance_type,
-                    gpu_type=normalized_gpu,
                 )
             return AvailabilityResult(
                 region=region,
                 available=False,
                 instance_type=instance_type,
-                gpu_type=normalized_gpu,
                 reason=f"{instance_type} not offered in {region}",
             )
         except ClientError as e:
@@ -96,7 +77,6 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
                 region=region,
                 available=True,
                 instance_type=instance_type,
-                gpu_type=normalized_gpu,
                 reason=f"EC2 API error: {error_code}; skipping availability check",
             )
         except Exception as e:
@@ -104,6 +84,5 @@ class InstanceAvailabilityChecker(BaseAWSProvider):
                 region=region,
                 available=True,
                 instance_type=instance_type,
-                gpu_type=normalized_gpu,
                 reason=f"Error: {e}; skipping availability check",
             )

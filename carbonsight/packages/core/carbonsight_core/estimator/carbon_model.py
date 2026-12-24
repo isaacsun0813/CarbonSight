@@ -12,13 +12,16 @@ from datetime import UTC, datetime, timedelta
 from math import ceil, isclose, isfinite
 from typing import Any
 
-from carbonsight_core.cloud.aws.gpu_catalog import aws_job_estimate_unavailable
+from carbonsight_core.cloud.aws.gpu_catalog import (
+    aws_instance_for_job,
+    aws_job_estimate_unavailable,
+)
+from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.estimator.power_model import (
     expected_it_power_w,
     gpu_power_notes,
     sample_power_params,
 )
-from carbonsight_core.estimator.pricing import estimate_cost_usd, estimate_job_cost
 from carbonsight_core.heuristics.long_jobs import LastDayExtrapolation, LongJobRule
 from carbonsight_core.models import ActualRunResult, EstimateResult, JobSpec
 from carbonsight_core.watttime import (
@@ -165,13 +168,15 @@ def observed_duration_hours(segments: Sequence[ObservedSegment]) -> float | None
 class JobCarbonEstimator:
     """Forecast and actual CO₂ for a job using one WattTime client (token cache is per-client)."""
 
-    __slots__ = ("_watt_time", "_long_jobs")
+    __slots__ = ("_watt_time", "_long_jobs", "_prices")
 
     def __init__(
         self, watt_time: WattTimeClient, *, long_jobs: LongJobRule = LastDayExtrapolation(),
+        prices: PriceTable | None = None,
     ) -> None:
         self._watt_time = watt_time
         self._long_jobs = long_jobs
+        self._prices = prices or packaged_prices()
 
     @staticmethod
     def sample_energy_mwh(job: JobSpec, rng: random.Random | None = None) -> list[float]:
@@ -257,21 +262,32 @@ class JobCarbonEstimator:
             p10 = samples_kg[int(0.10 * n)]
             p90 = samples_kg[int(0.90 * n)]
 
-        cost = estimate_job_cost(
-            job.gpu_type, job.gpu_count, job.duration_hours, cloud_region, use_spot=use_spot,
+        cost_usd = None
+        # A job with a known instance has a price, even where its totals are withheld after a run.
+        cost_missing_reason = (
+            aws_job_estimate_unavailable(job) if aws_instance_for_job(job) is None else None
         )
+        if cost_missing_reason is None:
+            hourly_usd = self._prices.hourly_usd(job, cloud_region, use_spot=use_spot)
+            if hourly_usd is None:
+                raise ValueError(f"no AWS price for {job.gpu_type}:{job.gpu_count} in {cloud_region}")
+            cost_usd = hourly_usd * job.duration_hours
 
         return EstimateResult(
             cloud=cloud,
             cloud_region=cloud_region,
             watttime_regions=watttime_regions,
-            expected_cost_usd=cost.usd,
+            expected_cost_usd=cost_usd,
+            cost_missing_reason=cost_missing_reason,
             expected_co2_kg_mean=mean_kg,
             expected_co2_kg_p10=p10,
             expected_co2_kg_p90=p90,
             carbon_missing_reason=missing_reason,
             mapping_confidence=mapping_confidence,
-            notes=list(cost.notes) + gpu_power_notes(job) + ([] if job.has_duration_estimate else ["estimate:one_hour_comparison; runtime unknown"]),
+            notes=[
+                f"cost:{self._prices.label(use_spot=use_spot)}" if cost_missing_reason is None
+                else f"cost:unknown; {cost_missing_reason}"
+            ] + gpu_power_notes(job) + ([] if job.has_duration_estimate else ["estimate:one_hour_comparison; runtime unknown"]),
         )
 
     def capture_forecast(
@@ -417,10 +433,12 @@ class JobCarbonEstimator:
 
         actual_cost_usd = None
         try:
-            actual_cost_usd = estimate_cost_usd(
-                job.gpu_type, job.gpu_count, actual_duration_hours, cloud_region, use_spot=use_spot,
-            )
-            if require_coverage and (not isfinite(actual_cost_usd) or actual_cost_usd < 0):
+            hourly_usd = self._prices.hourly_usd(job, cloud_region, use_spot=use_spot)
+            if hourly_usd is not None:
+                actual_cost_usd = hourly_usd * actual_duration_hours
+            if require_coverage and actual_cost_usd is not None and (
+                not isfinite(actual_cost_usd) or actual_cost_usd < 0
+            ):
                 actual_cost_usd = None
         except Exception:
             if not require_coverage:

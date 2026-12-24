@@ -28,7 +28,7 @@ Key behavior from the code:
 - **Ranking policy**: sort by lowest `expected_co2_kg_mean`, then apply a **cost ceiling** based on `--max-cost-premium` vs the cheapest region.
 - **GPU utilization**: fix `JobSpec.gpu_utilization` via `--gpu-util 0..1` or `--nvidia-smi` on `advise`/`run`/`train` (otherwise power model samples 0.6–0.9).
 - **Registry required**: the CLI loads a mapping registry JSON (defaults to a seeded file if present).
-- **Live AWS pricing (optional)**: `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing` uses EC2 spot history when `--spot`, and Pricing API on-demand when `--no-spot` (or `advise` without `--spot`). `--static-pricing` forces static tables. JSON may include `notes` like `cost:live_spot`, `cost:live_ondemand`, or `cost:static_*_fallback`.
+- **AWS pricing**: live prices for your account by default when boto3 finds credentials, otherwise the packaged, dated copy of AWS's public price list (`--static-pricing` or `CARBONSIGHT_LIVE_AWS_PRICING=0` forces it). Output names the source and date. Public list prices only: no private discounts, Savings Plans or credits. IAM: `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory`, `ec2:DescribeRegions`.
 - **Credentials and carbon data required**: without WattTime credentials, with a rejected login, or when no region has a forecast, the CLI prints one error and exits 1. A region without a forecast is left out; only a region pinned in the YAML can still launch (`run`, no deadline, no carbon budget), with carbon shown as `unknown`.
 
 Relevant code:
@@ -57,7 +57,7 @@ Relevant code:
 
 Key behavior from the code:
 
-- **Spot pricing**: `--spot` (default ON) sets `resources.use_spot: true` in the patched YAML. By default, cost uses static on-demand × 35% (`SPOT_PRICE_FRACTION`). With `CARBONSIGHT_LIVE_AWS_PRICING=1` or `--live-pricing`, spot cost uses EC2 `describe_spot_price_history`; on-demand (`--no-spot`) uses Pricing API `get_products`. Falls back to static tables on API errors. `--static-pricing` forces static tables.
+- **Spot pricing**: `--spot` (default ON) sets `resources.use_spot: true` in the patched YAML. Cost uses the current Spot price when live, otherwise on-demand × 35%, labeled as an estimate.
 - **Immediate region ranking (no deadline)**: `run` picks from `AwsRegionRankingService`. `--max-delay 6h` scans the forecast for the lowest-carbon start time within the delay window and only prints a recommendation; it does not delay launch. Default `0h` (run immediately). Skipped when `finish_by` is set.
 - **Dynamic planner (deadline)**: YAML `carbonsight.finish_by` or `--finish-by` prints a `planning/plan_dynamic_job` simulation (greedy spot, idle/wait, Safety Net on-demand fallback) and then runs a monitored loop (`planning/DynamicJob` driven from `run.py`): launch, poll, and relaunch after an observed preemption (`--poll-seconds`, `--idle-tick-hours`). The SkyPilot polling/launch path is covered by fake-runner tests only and still needs a manual check on a real AWS account. Spot lifetimes use an **assumed** 4h prior (labeled as such, not AWS data) until observations exist; launches, observed preemptions and pre-plan launch-then-terminate probes are stored in local SQLite (`spot_observations` in `runs.db`) and replayed on later runs. With a deadline the CLI also fetches AWS Spot Instance Advisor bands (undocumented, coarse, trailing 30 days; fails open) and uses them only as relative regional weights on that prior; the posterior switches to Nelson–Aalen after 5 observed preemptions in a region. With `--probe`, a real Spot-enabled deadline launch runs one AWS Spot probe per candidate region before planning. Probes bill real GPU instances, require vCPU quota, and still need verification on a real AWS account. The advisor fetch, the pre-plan probe wiring and the hybrid prior are covered by unit tests with fake data only. Optional `carbon_budget_kg` / `carbon_price` in YAML or via CLI (CLI overrides only when passed).
 - **YAML → SkyPilot**: `duration` and the `carbonsight` block are read for planning then **stripped** from the patched YAML sent to SkyPilot.
@@ -156,7 +156,7 @@ Shows signed savings across comparable completed runs, with separate carbon and 
 - **CLI entrypoint**: `carbonsight/apps/cli/carbonsight_cli/main.py`
 - **Core orchestration**: `carbonsight/packages/core/carbonsight_core/region_ranking.py`
 - **Estimator**: `carbonsight/packages/core/carbonsight_core/estimator/`
-- **Live AWS pricing**: `carbonsight/packages/core/carbonsight_core/cloud/aws/` (`SpotPriceProvider`, `OnDemandPriceProvider`; used from `estimator/pricing.py`)
+- **AWS pricing**: `carbonsight/packages/core/carbonsight_core/cloud/aws/` (`prices.py` `PriceTable`, `live_prices.py`, `SpotPriceProvider`, `OnDemandPriceProvider`)
 - **AWS GPU instance catalog**: `carbonsight/packages/core/carbonsight_core/cloud/aws/gpu_catalog.py`
 - **AWS provider base**: `carbonsight/packages/core/carbonsight_core/cloud/aws/base.py` (`BaseAWSProvider` — shared session/client for spot, on-demand, preflight)
 - **Cloud protocols**: `carbonsight/packages/core/carbonsight_core/cloud/base.py`

@@ -1,4 +1,5 @@
 """Pytest config; load dotenv for E2E if present."""
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -23,7 +24,16 @@ def flat_forecast(value: float, *, hours: float = 72) -> dict:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Add e2e marker."""
+    """Block AWS credentials and live pricing for every test and subprocess; add markers."""
+    os.environ["AWS_CONFIG_FILE"] = os.environ["AWS_SHARED_CREDENTIALS_FILE"] = os.devnull
+    os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
+    os.environ["CARBONSIGHT_LIVE_AWS_PRICING"] = "false"
+    for name in (
+        "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    ):
+        os.environ.pop(name, None)
     config.addinivalue_line("markers", "e2e: end-to-end tests (may use vcr replay)")
     config.addinivalue_line(
         "markers",

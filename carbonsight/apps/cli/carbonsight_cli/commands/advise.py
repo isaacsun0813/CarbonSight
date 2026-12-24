@@ -15,6 +15,7 @@ from carbonsight_cli.commands.job_setup import (
     forecast_window_line,
     load_config,
     load_job_spec,
+    load_prices,
     load_registry,
     rank_or_exit,
     resolve_registry_file,
@@ -46,7 +47,9 @@ def run_advise(
         raise typer.Exit(1)
 
     watt_time = WattTimeClient(config)
-    ranking = AwsRegionRankingService(reg, watt_time)
+    ranking = AwsRegionRankingService(
+        reg, watt_time, prices=load_prices(config, job, reg, use_spot=use_spot),
+    )
 
     request = RankingRequest(max_cost_premium=max_cost_premium)
     result = rank_or_exit(ranking, job, request, use_spot=use_spot)
@@ -58,9 +61,13 @@ def run_advise(
         typer.echo(json.dumps(result.model_dump(mode="json"), indent=2))
         return
 
-    min_cost = min(row.expected_cost_usd for row in result.regions)
+    costs = [row.expected_cost_usd for row in result.regions]
+    min_cost = None if None in costs else min(costs)
     premium_pct = int(max_cost_premium * 100)
-    table = Table(title=f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})")
+    table = Table(title=(
+        "Greenest regions (cost unknown)" if min_cost is None
+        else f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})"
+    ))
     table.add_column("Region", style="cyan")
     table.add_column("IT CO2 mean (kg)" if job.has_duration_estimate else "IT CO2 (kg/h)", justify="right")
     table.add_column("IT CO2 p10-p90" if job.has_duration_estimate else "IT CO2 p10-p90 (kg/h)", justify="right")
@@ -68,17 +75,22 @@ def run_advise(
     table.add_column("vs cheapest", justify="right")
     table.add_column("Confidence", justify="right")
     for row in result.regions:
-        premium = (row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0
+        cost = premium = "unknown"
+        if min_cost is not None:
+            cost = f"${row.expected_cost_usd:.2f}"
+            premium = f"+{(row.expected_cost_usd - min_cost) / min_cost * 100 if min_cost else 0.0:.0f}%"
         table.add_row(
             f"{row.cloud}/{row.cloud_region}",
             f"{row.expected_co2_kg_mean:.2f}" if row.carbon_available else "unknown",
             f"{row.expected_co2_kg_p10:.1f}-{row.expected_co2_kg_p90:.1f}" if row.carbon_available else "unknown",
-            f"${row.expected_cost_usd:.2f}",
-            f"+{premium:.0f}%",
+            cost,
+            premium,
             f"{row.mapping_confidence:.2f}",
         )
     Console().print(table)
     typer.echo(forecast_window_line(result.forecast_window))
+    if min_cost is not None:
+        typer.echo(f"Prices: {result.price_source}")
 
     hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
     if hidden:
@@ -86,9 +98,13 @@ def run_advise(
             f"  {hidden} region(s) hidden — too expensive vs cheapest. Use --max-cost-premium to widen."
         )
     if explain:
+        ceiling = (
+            "not applied" if min_cost is None
+            else f"${request.cost_ceiling_usd(min_cost):.2f} (+{premium_pct}% above cheapest)"
+        )
         typer.echo(
             f"  Green rank: IT operational CO2 (live WattTime data; facility overhead excluded). "
-            f"Cost ceiling: ${request.cost_ceiling_usd(min_cost):.2f} (+{premium_pct}% above cheapest)."
+            f"Cost ceiling: {ceiling}."
         )
 
 
@@ -118,17 +134,17 @@ def advise(
     live_pricing: bool = typer.Option(
         False,
         "--live-pricing",
-        help="Use live AWS EC2 spot prices for cost estimates (when --spot).",
+        help="Use your account's live AWS prices (the default when credentials exist).",
     ),
     static_pricing: bool = typer.Option(
         False,
         "--static-pricing",
-        help="Force static cost tables instead of live AWS pricing.",
+        help="Use the packaged AWS public price list instead of live prices.",
     ),
     spot: bool = typer.Option(
         False,
         "--spot/--no-spot",
-        help="Estimate cost using spot pricing (static 35%% or live when --live-pricing).",
+        help="Estimate cost at Spot prices (live, else 35%% of on-demand).",
     ),
 ) -> None:
     """Print regions ranked greenest-first, filtered to those within your cost tolerance."""

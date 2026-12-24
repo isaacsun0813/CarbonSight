@@ -17,7 +17,7 @@ runner = CliRunner()
 def _write_task(tmp_path: Path, *, finish_by: str | None = None) -> Path:
     data = {
         "duration": "1h",
-        "resources": {"accelerators": "A100:1"},
+        "resources": {"accelerators": "H100:1"},
         "run": "python train.py",
     }
     if finish_by is not None:
@@ -35,6 +35,9 @@ def _stub_external_inputs(monkeypatch, tmp_path: Path, *, with_regions: bool = T
         def load_json(self, path: Path) -> None:
             assert path == registry_path
 
+        def all_regions(self):
+            return []
+
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
     monkeypatch.setattr(
         job_setup, "resolve_registry_json_file", lambda *args, **kwargs: registry_path,
@@ -48,10 +51,9 @@ def _stub_external_inputs(monkeypatch, tmp_path: Path, *, with_regions: bool = T
             live_aws_pricing=False,
         ),
     )
-    monkeypatch.setattr(job_setup, "configure_pricing", lambda *args, **kwargs: None)
     monkeypatch.setattr(plan_static, "WattTimeClient", lambda config: object())
 
-    def fake_region_inputs(registry, watt_time, job, constraints):
+    def fake_region_inputs(registry, watt_time, job, constraints, region_codes):
         if not with_regions:
             return []
         t0 = constraints.now_utc

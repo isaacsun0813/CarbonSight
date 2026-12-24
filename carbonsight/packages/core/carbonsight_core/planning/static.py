@@ -4,7 +4,7 @@ This planner is exposed by ``carbonsight plan-static`` but is not used by the
 ``run`` launch path.
 """
 
-from carbonsight_core.estimator.pricing import estimate_job_cost
+from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.constraints import (
     filter_by_priority,
@@ -21,9 +21,11 @@ from carbonsight_core.planning.types import (
 from carbonsight_core.planning.utility import (
     calc_utility,
     carbon_rate_kg_per_hr,
+    cheapest_ondemand_rate,
     deadline_pressure,
     forecast_window_carbon,
     parse_forecast_utc,
+    priced_regions,
     progress_value,
 )
 
@@ -38,26 +40,19 @@ def _migration_cost(
     return constraints.migration_cost_usd.get((from_region, to_region), 0.0)
 
 
-def _cheapest_ondemand_rate(regions: list[RegionPlanInput], job: JobSpec) -> float:
-    rates: list[float] = []
-    for region in regions:
-        est = estimate_job_cost(
-            job.gpu_type, job.gpu_count, 1.0, region.cloud_region, use_spot=False,
-        )
-        rates.append(est.usd)
-    return min(rates) if rates else 0.0
-
-
 def enumerate_candidates(
     job: JobSpec,
     constraints: PlanConstraints,
     regions: list[RegionPlanInput],
     *,
     checkpoint_region: str | None = None,
+    prices: PriceTable | None = None,
 ) -> list[PlanCandidate]:
     """Build all (region, start_slot, mode) candidates with scores."""
     job.require_duration_estimate()
-    c_od_min = _cheapest_ondemand_rate(regions, job)
+    prices = prices or packaged_prices()
+    regions = priced_regions(regions, job, prices)
+    c_od_min = cheapest_ondemand_rate(regions, job, prices)
     candidates: list[PlanCandidate] = []
 
     for region in regions:
@@ -83,14 +78,10 @@ def enumerate_candidates(
 
             for mode in (JobMode.SPOT, JobMode.ON_DEMAND):
                 use_spot = mode == JobMode.SPOT
-                cost_est = estimate_job_cost(
-                    job.gpu_type,
-                    job.gpu_count,
-                    job.duration_hours,
-                    region.cloud_region,
-                    use_spot=use_spot,
-                )
-                cost_usd = cost_est.usd + migration_usd
+                hourly_usd = prices.hourly_usd(job, region.cloud_region, use_spot=use_spot)
+                if hourly_usd is None:
+                    continue
+                cost_usd = hourly_usd * job.duration_hours + migration_usd
                 cost_rate = cost_usd / job.duration_hours if job.duration_hours > 0 else 0.0
                 utility = calc_utility(
                     v_t,
@@ -126,10 +117,11 @@ def plan_static_job(
     regions: list[RegionPlanInput],
     *,
     checkpoint_region: str | None = None,
+    prices: PriceTable | None = None,
 ) -> PlanResult:
     """Enumerate, filter by priority, return best candidate."""
     all_candidates = enumerate_candidates(
-        job, constraints, regions, checkpoint_region=checkpoint_region,
+        job, constraints, regions, checkpoint_region=checkpoint_region, prices=prices,
     )
     feasible, filtered_out = filter_by_priority(all_candidates, constraints)
     best = pick_best_candidate(feasible)

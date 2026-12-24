@@ -15,7 +15,6 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from carbonsight_core.cloud.aws.base import HAS_BOTO, BaseAWSProvider, ClientError
-from carbonsight_core.cloud.aws.gpu_catalog import aws_gpu_instance_spec
 from carbonsight_core.config import Config
 
 logger = logging.getLogger(__name__)
@@ -74,11 +73,7 @@ class SpotLaunchProbe(BaseAWSProvider):
         value = ssm.get_parameter(Name=_AMI_SSM_PARAMETER)["Parameter"]["Value"]
         return self._set_cached(cache_key, value)
 
-    def probe(self, region: str, gpu_type: str) -> ProbeResult:
-        spec = aws_gpu_instance_spec(gpu_type)
-        if spec is None:
-            return ProbeResult(region, "", None, f"no EC2 instance type known for {gpu_type!r}")
-        instance_type = spec.instance_type
+    def probe(self, region: str, instance_type: str) -> ProbeResult:
         if not HAS_BOTO:
             return ProbeResult(region, instance_type, None, "boto3 not installed")
 

@@ -46,7 +46,7 @@ def _constraints(
 class TestStaticPlannerDeadline:
     def test_rejects_late_finish(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=4.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -61,7 +61,7 @@ class TestStaticPlannerDeadline:
 
     def test_finds_feasible_within_deadline(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -78,7 +78,7 @@ class TestStaticPlannerDeadline:
 class TestStaticPlannerCarbonBudget:
     def test_carbon_budget_filters_dirty_now(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dirty = RegionPlanInput(
             cloud_region="us-east-1",
             watttime_regions=[("PJM_DC", 1.0)],
@@ -100,7 +100,7 @@ class TestStaticPlannerCarbonBudget:
 class TestStaticPlannerCostPremium:
     def test_cost_premium_filters_expensive_region(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         cheap = RegionPlanInput(
             cloud_region="us-east-1",
             watttime_regions=[("PJM_DC", 1.0)],
@@ -120,7 +120,7 @@ class TestStaticPlannerCostPremium:
 class TestStaticPlannerWait:
     def test_waiting_wins_when_moer_drops(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         values = [900.0, 900.0, 900.0, 200.0, 200.0, 200.0, 200.0]
         regions = [
             RegionPlanInput(
@@ -138,7 +138,7 @@ class TestStaticPlannerWait:
 class TestStaticPlannerLambda:
     def test_lambda_shifts_toward_greener_region(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dirty_cheap = RegionPlanInput(
             cloud_region="us-east-1",
             watttime_regions=[("PJM_DC", 1.0)],
@@ -161,7 +161,7 @@ class TestStaticPlannerLambda:
 class TestStaticPlannerEmpty:
     def test_empty_feasible_returns_none(self) -> None:
         t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=10.0)
+        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=10.0)
         regions = [
             RegionPlanInput(
                 cloud_region="us-east-1",
@@ -193,7 +193,7 @@ class TestBuildRegionPlanInputs:
         inputs = build_region_plan_inputs(
             registry,
             watt_time,
-            JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1.0),
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0),
             _constraints(t0, deadline_hours=2.0),
         )
 
@@ -224,7 +224,7 @@ class TestBuildRegionPlanInputs:
         ]
         inputs = build_region_plan_inputs(
             registry, watt_time,
-            JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1),
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1),
             _constraints(t0 + timedelta(hours=1), deadline_hours=2),
         )
         actual = [point["value"] for region in inputs for point in region.forecast_points]
@@ -245,7 +245,7 @@ class TestPlanningItEnergy:
 @pytest.mark.parametrize(("samples", "accepted"), [(8, True), (1, False)])
 def test_budget_needs_a_forecast_that_covers_the_job(samples: int, accepted: bool) -> None:
     t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-    job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=2.0)
+    job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
     region = RegionPlanInput(
         cloud_region="us-east-1", watttime_regions=[("PJM_DC", 1.0)],
         forecast_points=_forecast(t0, [100.0] * samples), forecast_period_seconds=3600,
@@ -266,6 +266,6 @@ def test_region_whose_forecast_starts_late_is_skipped(late_minutes: int, kept: i
     watt_time.get_forecast.return_value = {
         "data": _forecast(t0 + timedelta(minutes=late_minutes), [100.0] * 4),
     }
-    job = JobSpec(gpu_type="A100", gpu_count=1, duration_hours=1)
+    job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1)
     inputs = build_region_plan_inputs(registry, watt_time, job, _constraints(t0, deadline_hours=2))
     assert len(inputs) == kept

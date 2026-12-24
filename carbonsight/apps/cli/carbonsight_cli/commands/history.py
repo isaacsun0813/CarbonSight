@@ -1,5 +1,6 @@
 """List recorded runs and their available evidence."""
 
+import json
 from pathlib import Path
 
 import typer
@@ -23,6 +24,13 @@ def format_value(value: float | None, unit: str) -> str:
     return f"{value:.2f} {unit}" if value is not None else "unavailable"
 
 
+def gpu_shape(run: RunRecord) -> str:
+    """GPUs per node, and the node count when the totals cover more than one."""
+    nodes = json.loads(run.job_spec_json or "{}").get("num_nodes", 1)
+    shape = f"{run.gpu_type} × {run.gpu_count}"
+    return f"{shape} × {nodes} nodes" if nodes > 1 else shape
+
+
 def run_history_table(runs: list[RunRecord]) -> Table:
     table = Table(title=f"Run History ({len(runs)})")
     for title in ("ID / Date", "Status", "Planned", "Execution estimate", "On-demand benchmark", "Estimated difference"):
@@ -31,7 +39,7 @@ def run_history_table(runs: list[RunRecord]) -> Table:
         planned = "\n".join((
             f"{run.cloud_region or 'unavailable'}"
             + (f" · {'spot' if run.use_spot else 'on demand'}" if run.use_spot is not None else ""),
-            f"{run.gpu_type} × {run.gpu_count} · {format_value(run.duration_hours, 'h')}",
+            f"{gpu_shape(run)} · {format_value(run.duration_hours, 'h')}",
             f"{format_value(run.estimated_co2_kg, 'kg')} / {format_value(run.estimated_cost_usd, 'USD')}",
         ))
         observed = "\n".join(filter(None, (

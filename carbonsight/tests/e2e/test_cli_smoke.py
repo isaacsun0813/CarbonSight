@@ -156,8 +156,8 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
     import textwrap
 
     import yaml
+    from carbonsight_core.cloud.aws.prices import packaged_prices
     from carbonsight_core.estimator.power_model import expected_it_power_w
-    from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION
     from carbonsight_core.models import JobSpec
     from carbonsight_core.watttime import LB_TO_KG
 
@@ -265,10 +265,13 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
     assert (row["baseline_region"], row["cloud_region"], row["actual_region"]) == (
         "us-east-1", "eu-north-1", "eu-north-1",
     )
-    assert row["baseline_cost_usd"] == pytest.approx(.53)
-    assert row["estimated_cost_usd"] == pytest.approx(.53 * 1.15 * SPOT_PRICE_FRACTION)
+    t4 = JobSpec(gpu_type="T4")
+    us_east = packaged_prices().hourly_usd(t4, "us-east-1", use_spot=False)
+    eu_north_spot = packaged_prices().hourly_usd(t4, "eu-north-1", use_spot=True)
+    assert row["baseline_cost_usd"] == pytest.approx(us_east)
+    assert row["estimated_cost_usd"] == pytest.approx(eu_north_spot)
     assert row["actual_duration_hours"] == 1
-    assert row["actual_cost_usd"] == pytest.approx(.53 * 1.15 * SPOT_PRICE_FRACTION)
+    assert row["actual_cost_usd"] == pytest.approx(eu_north_spot)
     power = expected_it_power_w(JobSpec.model_validate(json.loads(row["job_spec_json"])))
     baseline_carbon = power / 1e6 * 1000 * LB_TO_KG
     actual_carbon = power / 1e6 * 100 * LB_TO_KG
@@ -290,6 +293,6 @@ def test_stubbed_managed_run_persists_estimates_and_reports_differences(tmp_path
     assert "Cheapest modeled immediate on-demand benchmark" in report
     assert "Estimated difference" in report and "grid forecast error" in report
     assert f"{baseline_carbon - actual_carbon:+.2f} kg" in report
-    assert f"{.53 - .53 * 1.15 * SPOT_PRICE_FRACTION:+.2f} USD" in report
+    assert f"{us_east - eu_north_spot:+.2f} USD" in report
     requests = [json.loads(line) for line in (tmp_path / "http.jsonl").read_text().splitlines()]
     assert {request["path"] for request in requests} == {"/v2/login", "/v3/forecast", "/v3/historical"}

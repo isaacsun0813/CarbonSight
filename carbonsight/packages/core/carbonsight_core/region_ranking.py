@@ -9,18 +9,17 @@ Sequential WattTime calls: the client token cache is not thread-safe for paralle
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from math import isfinite
 
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
 from carbonsight_core.cloud.aws.gpu_catalog import (
-    aws_gpu_instance_spec,
+    aws_instance_for_job,
     aws_job_estimate_unavailable,
     aws_job_quota_vcpus,
 )
+from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
-from carbonsight_core.estimator.pricing import CostEstimate, estimate_job_cost
 from carbonsight_core.heuristics.base import RankingRequest, RegionPolicy
 from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
 from carbonsight_core.heuristics.missing_data import MissingDataPolicy
@@ -69,6 +68,7 @@ class AwsRegionRankingService:
         "_enabled_regions_provider",
         "_estimator",
         "_policies",
+        "_prices",
     )
 
     def __init__(
@@ -80,13 +80,15 @@ class AwsRegionRankingService:
         availability_checker: InstanceAvailabilityChecker | None = None,
         enabled_regions_provider: EnabledRegionsProvider | None = None,
         policies: Sequence[RegionPolicy] = (MissingDataPolicy(), CostCeilingPolicy()),
+        prices: PriceTable | None = None,
     ) -> None:
         self._policies = policies
+        self._prices = prices or packaged_prices()
         self._registry = registry
         self._quota_checker = quota_checker
         self._availability_checker = availability_checker
         self._enabled_regions_provider = enabled_regions_provider
-        self._estimator = JobCarbonEstimator(watt_time)
+        self._estimator = JobCarbonEstimator(watt_time, prices=self._prices)
 
     def rank(
         self, job: JobSpec, request: RankingRequest, *, use_spot: bool = False,
@@ -111,7 +113,15 @@ class AwsRegionRankingService:
             end_utc=start + timedelta(hours=job.duration_hours),
             extrapolated_hours=max(0.0, job.duration_hours - MAX_FORECAST_HOURS),
         )
-        return RegionRanking(regions=rows, excluded=excluded, forecast_window=window)
+        return RegionRanking(
+            regions=rows,
+            excluded=excluded,
+            forecast_window=window,
+            price_source=(
+                None if aws_instance_for_job(job) is None
+                else self._prices.label(use_spot=use_spot)
+            ),
+        )
 
     def collect_estimates(
         self,
@@ -157,17 +167,17 @@ class AwsRegionRankingService:
         unavailable = aws_job_estimate_unavailable(job)
         if unavailable:
             return ImmediateBaseline(start, detail=unavailable)
-        spec = aws_gpu_instance_spec(job.gpu_type)
+        spec = aws_instance_for_job(job)
         assert spec is not None
 
-        offers: list[tuple[CloudRegionEntry, CostEstimate]] = []
-        for entry in self._candidates(job, False, region_pin):
-            price = estimate_job_cost(job.gpu_type, job.gpu_count, 1.0, entry.region_code, use_spot=False)
-            if isfinite(price.usd) and price.usd >= 0:
-                offers.append((entry, price))
+        # _candidates only yields regions that have a price.
+        offers = [
+            (entry, self._prices.hourly_usd(job, entry.region_code, use_spot=False))
+            for entry in self._candidates(job, False, region_pin)
+        ]
         if not offers:
             return ImmediateBaseline(start, detail="no eligible priced on-demand region")
-        entry, price = min(offers, key=lambda offer: (offer[1].usd, offer[0].region_code))
+        entry, hourly_usd = min(offers, key=lambda offer: (offer[1], offer[0].region_code))
 
         end = start + timedelta(hours=job.duration_hours if job.has_duration_estimate else 1)
         carbon = None
@@ -182,10 +192,10 @@ class AwsRegionRankingService:
         except (WattTimeError, ValueError, KeyError, TypeError, OverflowError):
             detail = "baseline forecast unavailable or incomplete"
         return ImmediateBaseline(
-            start, region=entry.region_code, instance_type=spec.instance_type, hourly_usd=price.usd,
-            price_source=price.notes[0] if price.notes else "cost:static_ondemand",
+            start, region=entry.region_code, instance_type=spec.instance_type, hourly_usd=hourly_usd,
+            price_source=self._prices.label(use_spot=False),
             forecast_end_utc=end, co2_kg=carbon, forecast=forecast, detail=detail,
-            cost_usd=price.usd * job.duration_hours if job.has_duration_estimate else None,
+            cost_usd=hourly_usd * job.duration_hours if job.has_duration_estimate else None,
             forecast_source="WattTime" if forecast is not None else None,
         )
 
@@ -223,6 +233,10 @@ class AwsRegionRankingService:
     ) -> str | None:
         if enabled_regions is not None and entry.region_code not in enabled_regions:
             return _ENABLED_REGION_SKIP_REASON
+        spec = aws_instance_for_job(job)
+        if self._prices.hourly_usd(job, entry.region_code, use_spot=use_spot) is None:
+            instance = spec.instance_type if spec else job.gpu_type
+            return f"no AWS price for {instance} in {entry.region_code}"
         if self._quota_checker is not None and quota_vcpus is not None:
             quota = self._quota_checker.check_gpu_quota(
                 entry.region_code, quota_vcpus,
@@ -230,8 +244,8 @@ class AwsRegionRankingService:
             )
             if not quota.allowed:
                 return quota.reason
-        if self._availability_checker is not None and job.gpu_count:
-            offering = self._availability_checker.check_instance_offering(entry.region_code, job.gpu_type)
+        if self._availability_checker is not None and spec is not None:
+            offering = self._availability_checker.check_instance_offering(entry.region_code, spec.instance_type)
             if not offering.available:
                 return offering.reason
         return None

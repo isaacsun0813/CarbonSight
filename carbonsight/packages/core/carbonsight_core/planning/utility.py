@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.estimator.carbon_model import LB_TO_KG, it_mwh, time_weighted_moer
 from carbonsight_core.estimator.power_model import expected_it_power_w
 from carbonsight_core.models import JobSpec
@@ -104,3 +105,17 @@ def calc_utility(
         - lambda_co2_usd_per_kg * carbon_rate_kg_per_hr
         - amortized_migration
     )
+
+
+def priced_regions(
+    regions: list[RegionPlanInput], job: JobSpec, prices: PriceTable,
+) -> list[RegionPlanInput]:
+    """The regions with an on-demand price for the job."""
+    return [r for r in regions if prices.hourly_usd(job, r.cloud_region, use_spot=False) is not None]
+
+
+def cheapest_ondemand_rate(
+    regions: list[RegionPlanInput], job: JobSpec, prices: PriceTable,
+) -> float:
+    """USD per hour in the cheapest of ``priced_regions``."""
+    return min((prices.hourly_usd(job, r.cloud_region, use_spot=False) for r in regions), default=0.0)

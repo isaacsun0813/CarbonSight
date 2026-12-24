@@ -17,17 +17,23 @@ _ON_DEMAND_QUOTA_CODES: dict[str, str] = {
     "T4":   "L-DB2E81BA",  # Running On-Demand G and VT instances (g4dn)
     "A10G": "L-DB2E81BA",  # g5 (same G-and-VT bucket as T4)
     "L4":   "L-DB2E81BA",  # g6
-    "A100": "L-417A185B",  # Running On-Demand P instances (p4d / p4de)
-    "V100": "L-417A185B",  # p3 / p3dn
+    "L40S": "L-DB2E81BA",  # g6e
+    "A100": "L-417A185B",  # Running On-Demand P instances (p4d)
+    "A100-80GB": "L-417A185B",  # p4de
     "H100": "L-417A185B",  # p5
+    "H200": "L-417A185B",  # p5e / p5en
+    "B200": "L-417A185B",  # p6-b200
 }
 _SPOT_QUOTA_CODES: dict[str, str] = {
     "T4":   "L-3819A6DF",  # All G and VT Spot Instance Requests
     "A10G": "L-3819A6DF",
     "L4":   "L-3819A6DF",
+    "L40S": "L-3819A6DF",
     "A100": "L-7212CCBC",  # All P Spot Instance Requests
-    "V100": "L-7212CCBC",
+    "A100-80GB": "L-7212CCBC",
     "H100": "L-7212CCBC",
+    "H200": "L-7212CCBC",
+    "B200": "L-7212CCBC",
 }
 _DEFAULT_ON_DEMAND_QUOTA_CODE = "L-DB2E81BA"  # G and VT - safe fallback
 _DEFAULT_SPOT_QUOTA_CODE = "L-3819A6DF"

@@ -7,9 +7,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from botocore.exceptions import ClientError
 from carbonsight_core.cloud.aws.enabled_regions import EnabledRegionsProvider
+from carbonsight_core.cloud.aws.prices import packaged_prices
 from carbonsight_core.mapping.registry import CloudRegionEntry, Registry
 from carbonsight_core.models import EstimateResult, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
+
+T4_US_EAST_1 = packaged_prices().on_demand[("g4dn.xlarge", "us-east-1")]
 
 
 class TestEnabledRegionsProvider:
@@ -94,7 +97,7 @@ def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, r
     quota.check_gpu_quota.side_effect = lambda region, *args, **kwargs: SimpleNamespace(
         allowed=not (rejected_by == "quota" and region == "us-east-1"), reason="quota exceeded",
     )
-    offering.check_instance_offering.side_effect = lambda region, gpu: SimpleNamespace(
+    offering.check_instance_offering.side_effect = lambda region, instance: SimpleNamespace(
         available=not (rejected_by == "offering" and region == "us-east-1"), reason="not offered",
     )
     ranking = AwsRegionRankingService(
@@ -103,7 +106,7 @@ def test_ranking_reports_rejected_region_and_keeps_valid_region(mock_estimate, r
     )
     skips = []
     assert ranking.collect_estimates(
-        JobSpec(gpu_type="A100"), use_spot=True,
+        JobSpec(gpu_type="H100"), use_spot=True,
         on_region_skip=lambda region, reason: skips.append((region, reason)),
     ) == [result]
     reason = {
@@ -143,12 +146,12 @@ def test_immediate_baseline_freezes_cheapest_offer_before_forecasts(reverse, map
     job = JobSpec(gpu_type="T4", duration_hours=1)
     baseline = svc.immediate_on_demand_baseline(job, datetime(2026, 1, 1, tzinfo=UTC))
     assert baseline.region == "us-east-1"
-    assert baseline.hourly_usd == pytest.approx(0.53)
-    assert baseline.price_source == "cost:static_ondemand"
+    assert baseline.hourly_usd == T4_US_EAST_1
+    assert baseline.price_source == packaged_prices().label(use_spot=False)
     assert baseline.co2_kg is baseline.forecast_source is None
     assert baseline.decision_utc == datetime(2026, 1, 1, tzinfo=UTC)
     assert baseline.mode == "on_demand"
-    assert baseline.cost_usd == pytest.approx(.53)
+    assert baseline.cost_usd == T4_US_EAST_1
     assert [call.args[0] for call in forecast.call_args_list] == (["GAP"] if mapped else [])
 
 
@@ -170,7 +173,7 @@ def test_invalid_baseline_forecast_preserves_price_and_region(forecast):
     baseline = service.immediate_on_demand_baseline(
         JobSpec(gpu_type="T4", duration_hours=1), datetime(2026, 1, 1, tzinfo=UTC),
     )
-    assert (baseline.region, baseline.cost_usd) == ("us-east-1", pytest.approx(0.53))
+    assert (baseline.region, baseline.cost_usd) == ("us-east-1", T4_US_EAST_1)
     assert baseline.forecast is baseline.forecast_source is baseline.co2_kg is None
 
 
@@ -184,7 +187,7 @@ def test_immediate_baseline_respects_pins_account_quota_and_offering():
     quota = MagicMock(side_effect=lambda region, count, *, gpu_type, use_spot: SimpleNamespace(
         allowed=use_spot or region != "us-east-2", reason="quota",
     ))
-    offering = MagicMock(side_effect=lambda region, gpu: SimpleNamespace(
+    offering = MagicMock(side_effect=lambda region, instance: SimpleNamespace(
         available=region != "us-west-2", reason="offering",
     ))
     svc = AwsRegionRankingService(
@@ -201,19 +204,19 @@ def test_immediate_baseline_respects_pins_account_quota_and_offering():
     for region in ("us-east-1", "us-east-2", "us-west-2"):
         assert svc.immediate_on_demand_baseline(job, now, region_pin=region).region is None
     assert svc.immediate_on_demand_baseline(job, now, region_pin="eu-north-1").region == "eu-north-1"
-    assert svc.immediate_on_demand_baseline(job.model_copy(update={"instance_type": "g4dn.2xlarge"}), now).region is None
-    assert svc.immediate_on_demand_baseline(job.model_copy(update={"cpu_count": 8}), now).region is None
-    assert svc.immediate_on_demand_baseline(job.model_copy(update={"gpu_type": "L4"}), now).region is None
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"instance_type": "g4dn.12xlarge"}), now).region is None
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"cpu_count": 5}), now).region is None
+    assert svc.immediate_on_demand_baseline(job.model_copy(update={"gpu_type": "V100"}), now).region is None
 
 
 @pytest.mark.parametrize(
     ("job", "quota_limit", "required_vcpus", "eligible", "baseline_priced"),
     [
-        (JobSpec(gpu_type="V100"), 8, 8, True, True),
+        (JobSpec(gpu_type="H100"), 16, 16, True, True),
         (JobSpec(gpu_type="H100", gpu_count=8, instance_type="p5.48xlarge"), 100, 192, False, False),
-        (JobSpec(gpu_type="V100", instance_type="p3.16xlarge", gpu_count=8), 8, 64, False, False),
+        (JobSpec(gpu_type="A100", instance_type="p4d.24xlarge", gpu_count=8), 8, 96, False, False),
         (JobSpec(gpu_type="T4", cpu_count=8), 0, 8, False, False),
-        (JobSpec(gpu_type="T4", cpu_count=8), 8, 8, True, False),
+        (JobSpec(gpu_type="T4", cpu_count=8), 8, 8, True, True),
     ],
 )
 def test_quota_checks_launch_shape_independently_of_pricing(

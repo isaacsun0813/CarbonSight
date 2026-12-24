@@ -1,7 +1,6 @@
 """Quota preflight picks the spot or on-demand quota family that matches the launch."""
 
 import pytest
-
 from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.config import Config
 
@@ -37,7 +36,8 @@ def _checker_with(fake: _FakeServiceQuotas) -> QuotaChecker:
         ("A100", False, P_ON_DEMAND),
         ("A100", True, P_SPOT),
         ("H100", False, P_ON_DEMAND),
-        ("V100", True, P_SPOT),
+        ("H200", True, P_SPOT),
+        ("L40S", False, G_VT_ON_DEMAND),
     ],
 )
 def test_quota_code_for_gpu(gpu: str, use_spot: bool, expected: str) -> None:

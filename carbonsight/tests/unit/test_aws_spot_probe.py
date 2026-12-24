@@ -53,7 +53,7 @@ def make_probe(monkeypatch):
 class TestSpotLaunchProbe:
     def test_success_means_available_and_terminates(self, make_probe) -> None:
         ec2 = FakeEC2()
-        result = make_probe(ec2).probe("us-west-2", "A100")
+        result = make_probe(ec2).probe("us-west-2", "p4d.24xlarge")
         assert result.available is True
         assert result.instance_id == "i-abc" and result.terminate_error is None
         assert ec2.terminated == [["i-abc"]]
@@ -65,7 +65,7 @@ class TestSpotLaunchProbe:
 
     def test_capacity_error_means_unavailable(self, make_probe) -> None:
         ec2 = FakeEC2(run_error="InsufficientInstanceCapacity")
-        result = make_probe(ec2).probe("us-west-2", "A100")
+        result = make_probe(ec2).probe("us-west-2", "p4d.24xlarge")
         assert result.available is False
         assert ec2.terminated == []
 
@@ -73,13 +73,13 @@ class TestSpotLaunchProbe:
         "code", ["VcpuLimitExceeded", "UnauthorizedOperation", "RequestLimitExceeded", "MaxSpotInstanceCountExceeded"]
     )
     def test_other_errors_are_inconclusive(self, make_probe, code) -> None:
-        result = make_probe(FakeEC2(run_error=code)).probe("us-west-2", "A100")
+        result = make_probe(FakeEC2(run_error=code)).probe("us-west-2", "p4d.24xlarge")
         assert result.available is None
         assert code in result.detail
 
     def test_terminate_failure_is_reported(self, make_probe, caplog) -> None:
         ec2 = FakeEC2(terminate_error=True)
-        result = make_probe(ec2).probe("us-west-2", "A100")
+        result = make_probe(ec2).probe("us-west-2", "p4d.24xlarge")
         assert result.available is True
         assert result.terminate_error == "boom"
         assert "i-abc" in caplog.text
@@ -93,9 +93,5 @@ class TestSpotLaunchProbe:
         p = make_probe(ec2)
         monkeypatch.setattr(probe_mod, "ProbeResult", explode)
         with pytest.raises(KeyboardInterrupt):
-            p.probe("us-west-2", "A100")
+            p.probe("us-west-2", "p4d.24xlarge")
         assert ec2.terminated == [["i-abc"]]
-
-    def test_unknown_gpu_is_inconclusive(self, make_probe) -> None:
-        result = make_probe(FakeEC2()).probe("us-west-2", "MI300")
-        assert result.available is None
