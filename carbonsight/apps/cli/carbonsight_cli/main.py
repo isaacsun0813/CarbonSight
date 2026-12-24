@@ -12,10 +12,15 @@ from carbonsight_cli.commands import (
     plan_static,
     report,
     run,
+    setup,
     train,
 )
 
-app = typer.Typer(name="carbonsight", help="Greenest cloud advisor and launcher (WattTime + SkyPilot)")
+app = typer.Typer(
+    name="carbonsight",
+    help="Greenest cloud advisor and launcher (WattTime + SkyPilot)",
+    pretty_exceptions_show_locals=False,  # locals in a traceback can hold the WattTime password
+)
 
 def _print_version(requested: bool) -> None:
     if requested:
@@ -32,6 +37,7 @@ def _global_options(
     pass
 
 
+app.command("setup")(setup.setup_cmd)
 app.command("advise")(advise.advise)
 app.command("plan-static")(plan_static.plan_static_cmd)
 app.command("train")(train.train_cmd)

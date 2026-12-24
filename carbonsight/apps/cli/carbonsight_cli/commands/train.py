@@ -98,8 +98,8 @@ def train_cmd(
     managed: bool = typer.Option(False, "--managed", help="[launch] Use sky jobs launch"),
     yes: bool = typer.Option(False, "--yes", "-y", help="[launch] Pass --yes to SkyPilot"),
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
-    max_cost_premium: float = typer.Option(
-        0.20,
+    max_cost_premium: float | None = typer.Option(
+        None,
         "--max-cost-premium", min=0.0,
         help="Max extra cost vs cheapest region when choosing where to run.",
     ),
@@ -109,8 +109,8 @@ def train_cmd(
         help="GPU utilization in [0, 1] for the power model.",
     ),
     nvidia_smi: bool = typer.Option(False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi"),
-    spot: bool = typer.Option(
-        True,
+    spot: bool | None = typer.Option(
+        None,
         "--spot/--no-spot",
         help="Use spot instances for cost estimates and YAML patch (default: on).",
     ),
@@ -237,6 +237,7 @@ def train_cmd(
                 live_pricing=live_pricing,
                 static_pricing=static_pricing,
                 use_spot=spot,
+                default_spot=True,
             )
     finally:
         tmp.unlink(missing_ok=True)

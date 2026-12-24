@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 
 import typer
-from carbonsight_core.config import Config
 from carbonsight_core.mapping.refresh import RefreshReport, refresh_registry_mappings
 from carbonsight_core.mapping.registry import (
     DEFAULT_REGISTRY_PATH,
@@ -20,7 +19,11 @@ from carbonsight_core.mapping.validate import (
 )
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
-from carbonsight_cli.commands.job_setup import resolve_registry_file
+from carbonsight_cli.commands.job_setup import (
+    load_config,
+    require_watttime_login,
+    resolve_registry_file,
+)
 
 mappings_group = typer.Typer(help="Mapping registry and drift checks")
 
@@ -83,7 +86,7 @@ def validate(
     """Run drift checks (region-from-loc vs stored); print diff and confidence."""
     registry_path = resolve_registry_file(registry_path)
 
-    config = Config.from_env()
+    config = load_config(live_pricing=False, static_pricing=False)
     if not config.watttime_username or not config.watttime_password:
         skip_msg = (
             "Set WATTTIME_USERNAME and WATTTIME_PASSWORD to validate against live API."
@@ -134,10 +137,8 @@ def refresh(
     """Re-resolve WattTime regions from site coordinates; dry-run by default."""
     registry_path = resolve_registry_file(registry_path)
 
-    config = Config.from_env()
-    if not config.watttime_username or not config.watttime_password:
-        typer.echo("Set WATTTIME_USERNAME and WATTTIME_PASSWORD to refresh mappings.", err=True)
-        raise typer.Exit(1)
+    config = load_config(live_pricing=False, static_pricing=False)
+    require_watttime_login(config)
 
     registry = Registry()
     registry.load_json(registry_path)

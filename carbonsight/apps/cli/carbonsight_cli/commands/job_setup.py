@@ -21,7 +21,7 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 )
 from carbonsight_core.cloud.aws.live_prices import resolve_prices
 from carbonsight_core.cloud.aws.prices import PriceTable
-from carbonsight_core.config import Config
+from carbonsight_core.config import Config, ConfigError
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
@@ -315,11 +315,42 @@ def load_registry(registry_file: Path) -> Registry:
 
 def load_config(*, live_pricing: bool, static_pricing: bool) -> Config:
     """Load env config and apply the live/static pricing flags. No credential check."""
-    config = Config.from_env()
+    try:
+        config = Config.from_env()
+    except ConfigError as err:
+        typer.echo(f"Error: {err}", err=True)
+        raise typer.Exit(1) from None
     config.live_aws_pricing = resolve_live_aws_pricing(
         config, live_pricing=live_pricing, static_pricing=static_pricing
     )
     return config
+
+
+def require_watttime_login(config: Config) -> None:
+    if not config.watttime_username or not config.watttime_password:
+        typer.echo("Error: WattTime login is missing (WATTTIME_USERNAME, WATTTIME_PASSWORD). Run: carbonsight setup", err=True)
+        raise typer.Exit(1)
+
+
+def resolve_preferences(
+    config: Config, max_cost_premium: float | None, use_spot: bool | None, *, default_spot: bool | None,
+) -> tuple[float, bool | None]:
+    """Flag, else saved preference, else the command's default; say when a saved one changes a default.
+
+    ``default_spot=None`` is for a command with no Spot choice.
+    """
+    saved = []
+    if max_cost_premium is None:
+        max_cost_premium = config.max_cost_premium
+        if max_cost_premium != RankingRequest().max_cost_premium:
+            saved.append(f"up to {max_cost_premium * 100:g}% extra cost")
+    if use_spot is None and default_spot is not None:
+        use_spot = default_spot if config.use_spot is None else config.use_spot
+        if use_spot != default_spot:
+            saved.append("Spot" if use_spot else "on-demand")
+    if saved:
+        typer.echo(f"Using your saved preference: {', '.join(saved)}.", err=True)
+    return max_cost_premium, use_spot
 
 
 def load_prices(
