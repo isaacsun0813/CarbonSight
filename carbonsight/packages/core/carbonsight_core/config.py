@@ -30,6 +30,7 @@ class Config:
     live_aws_pricing: bool = True
     pricing_cache_ttl_seconds: int = 3600
     aws_profile: str | None = None
+    checkpoint_bucket: str | None = None
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -50,4 +51,5 @@ class Config:
             live_aws_pricing=str_to_bool(os.environ.get("CARBONSIGHT_LIVE_AWS_PRICING", "true")),
             pricing_cache_ttl_seconds=int(os.environ.get("CARBONSIGHT_PRICING_CACHE_TTL", "3600")),
             aws_profile=os.environ.get("AWS_PROFILE") or None,
+            checkpoint_bucket=os.environ.get("CARBONSIGHT_CHECKPOINT_BUCKET") or None,
         )

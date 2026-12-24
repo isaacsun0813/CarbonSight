@@ -131,7 +131,7 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--finish-by`, `--carbon-budget`, `--carbon-price` override YAML only when set; else use `carbonsight.*` in the file |
 | | `--probe` opts in to billable Spot capacity probes before a Spot-enabled deadline launch with `run` or `train --launch` |
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
-| | `--checkpoint` mounts checkpoint storage and passes stop signals to your script (off by default) |
+| | `--checkpoint` mounts your S3 bucket and passes stop signals to your script (off by default); `--checkpoint-bucket`, `--resume RUN_ID` |
 | `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
 | `carbonsight --version` | Print the installed version |
@@ -148,11 +148,22 @@ For an ordinary Spot job with flexible placement, CarbonSight gives SkyPilot up 
 
 A Spot run without a deadline is a SkyPilot managed job, so it restarts after AWS reclaims the machine. It starts from the beginning unless you pass `--checkpoint` and your script saves and loads its own checkpoints. A real preemption has not been tested yet.
 
+`--checkpoint` needs your own S3 bucket, from `--checkpoint-bucket NAME` or `CARBONSIGHT_CHECKPOINT_BUCKET`. CarbonSight never creates or deletes buckets. **Use a bucket that holds only checkpoints:** the whole bucket is mounted on the machine, so your job can read, change and delete everything in it.
+
+```bash
+carbonsight run train.yaml --checkpoint --checkpoint-bucket my-checkpoints
+carbonsight run train.yaml --checkpoint --checkpoint-bucket my-checkpoints --resume <run-id>
+```
+
+Each run writes to `s3://<bucket>/carbonsight/<run-id>/`, and the path is printed before launch. A restart after an interruption reuses the folder. `--resume <run-id>` continues in the folder that run used, so resuming a resumed run stays in the first folder. It needs the same bucket, stops if the run was recorded without a checkpoint, and warns if the run may still be active. An ID with no local record (for example from another machine) is used as the folder name, with a warning.
+
+The AWS credentials on the machine need `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` on the bucket. You pay for the storage until you delete it: `aws s3 rm --recursive s3://<bucket>/carbonsight/<run-id>/`, or add an S3 lifecycle rule on `carbonsight/`.
+
 With `--checkpoint`, your `run` block runs unchanged under `bash`, with two environment variables:
 
 | Variable | Value |
 |----------|-------|
-| `CARBONSIGHT_CKPT_DIR` | A directory in mounted storage, kept across restarts |
+| `CARBONSIGHT_CKPT_DIR` | This run's folder in the mounted bucket, kept across restarts |
 | `CARBONSIGHT_SAVE_STEPS` | `--checkpoint-interval` (default 500) |
 
 CarbonSight adds no flags to your command. With Hugging Face:

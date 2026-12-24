@@ -278,7 +278,8 @@ and stored separately from the decision snapshot.
 
 A Spot run without a deadline uses `sky jobs launch`, so SkyPilot relaunches an interrupted job. Checkpointing is separate and off by default. With `--checkpoint`:
 
-1. **Storage**: SkyPilot Storage is mounted at `/ckpt`, and survives re-provisioning.
+1. **Storage**: the user's own S3 bucket (`--checkpoint-bucket` or `CARBONSIGHT_CHECKPOINT_BUCKET`) is mounted at `/ckpt`. CarbonSight never creates or deletes buckets. SkyPilot can only mount a whole bucket, so the job can read, change and delete everything in it: use a bucket just for checkpoints. It needs `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject`.
+   Each run writes to `carbonsight/<run-id>/`, which relaunches of that run reuse and `--resume <run-id>` continues. The run ledger records each run's folder (`checkpoint_uri`), so resuming a resumed run stays in the first one. Delete it with `aws s3 rm --recursive s3://<bucket>/carbonsight/<run-id>/`, or set a lifecycle rule on `carbonsight/`.
 2. **Environment**: the task gets `CARBONSIGHT_CKPT_DIR` and `CARBONSIGHT_SAVE_STEPS`. No flags are added to the user's command; the script saves and loads its own checkpoints.
 3. **Wrapper** (`checkpoint_shim.py`, uploaded through `file_mounts`): runs the unchanged `run` block with `bash -c` in a new process group. It passes SIGTERM or SIGINT to the whole group, waits up to 110s for the group to empty, then kills it. After a signal it exits `128 + signal`, never 0, because SkyPilot does not relaunch a managed job that exited 0. Otherwise it exits with the block's own code.
 
