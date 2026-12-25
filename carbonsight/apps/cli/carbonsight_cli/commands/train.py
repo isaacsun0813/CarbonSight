@@ -105,7 +105,7 @@ def train_cmd(
     ),
     gpu_util: float | None = typer.Option(
         None,
-        "--gpu-util",
+        "--gpu-util", min=0.0, max=1.0,
         help="GPU utilization in [0, 1] for the power model.",
     ),
     nvidia_smi: bool = typer.Option(False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi"),

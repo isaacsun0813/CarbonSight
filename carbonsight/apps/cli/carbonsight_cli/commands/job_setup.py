@@ -258,23 +258,10 @@ def resolve_live_aws_pricing(
     return bool(config.live_aws_pricing)
 
 
-def ensure_job_inputs(yaml_path: Path, gpu_util: float | None) -> None:
-    """Check the job YAML exists and ``gpu_util`` is in range; exit 1 otherwise."""
-    if not yaml_path.exists():
-        typer.echo(f"Error: file not found: {yaml_path}", err=True)
-        raise typer.Exit(1)
-    if gpu_util is not None and not (0.0 <= gpu_util <= 1.0):
-        typer.echo("Error: --gpu-util must be between 0 and 1.", err=True)
-        raise typer.Exit(1)
-
-
 def load_job_spec(
     yaml_path: Path, *, gpu_util: float | None, nvidia_smi: bool, task: dict | None = None,
 ) -> JobSpec:
-    """Load the ``JobSpec`` and apply CLI GPU telemetry, warning if sampling failed.
-
-    Assumes ``ensure_job_inputs`` has already run.
-    """
+    """Load the ``JobSpec`` and apply CLI GPU telemetry, warning if sampling failed."""
     try:
         job = job_spec_from_sky_yaml(yaml_path, task=task)
         require_aws_shape(job)

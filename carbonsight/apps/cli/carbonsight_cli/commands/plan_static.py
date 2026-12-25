@@ -20,7 +20,6 @@ from carbonsight_core.watttime import WattTimeClient
 
 from carbonsight_cli.commands.job_setup import (
     carbonsight_block_from_yaml,
-    ensure_job_inputs,
     load_config,
     load_job_spec,
     load_prices,
@@ -58,8 +57,6 @@ def run_static_plan(
     json_out: bool = False,
 ) -> None:
     """Run the experimental one-shot planner without launching or patching a task."""
-    ensure_job_inputs(yaml_path, gpu_util)
-
     carbonsight_block = carbonsight_block_from_yaml(yaml_path)
     effective_finish_by = resolve_finish_by(
         finish_by, yaml_path, carbonsight_block=carbonsight_block,
@@ -151,7 +148,9 @@ def run_static_plan(
 
 
 def plan_static_cmd(
-    yaml_path: Path = typer.Option(..., "--yaml", "-y", help="Path to task YAML"),
+    yaml_path: Path = typer.Option(
+        ..., "--yaml", "-y", exists=True, dir_okay=False, help="Path to task YAML",
+    ),
     finish_by: str | None = typer.Option(
         None,
         "--finish-by",
@@ -176,7 +175,7 @@ def plan_static_cmd(
         None, "--registry", help="Override path to registry JSON",
     ),
     gpu_util: float | None = typer.Option(
-        None, "--gpu-util", help="Observed GPU utilization in [0, 1].",
+        None, "--gpu-util", min=0.0, max=1.0, help="Observed GPU utilization in [0, 1].",
     ),
     nvidia_smi: bool = typer.Option(
         False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi.",

@@ -13,6 +13,7 @@
 - A GPU count that AWS does not sell, such as `A100:1`, is rejected.
 - `train` defaults to `T4:1` and leaves CPUs and memory to the instance.
 - When WattTime refuses a new token too, `advise`, `run` with a pinned region and `mappings validate` stop with exit 1 instead of skipping regions.
+- A missing job file or a `--gpu-util` outside 0 to 1 exits 2, like other bad arguments, instead of 1.
 - `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
 
 ### Added

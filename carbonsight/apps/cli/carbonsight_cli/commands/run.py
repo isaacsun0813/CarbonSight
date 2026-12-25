@@ -76,7 +76,6 @@ from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTi
 from carbonsight_cli.commands.job_setup import (
     build_ranking_service,
     carbonsight_block_from_task,
-    ensure_job_inputs,
     forecast_window_line,
     load_config,
     load_job_spec,
@@ -1319,7 +1318,6 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         typer.echo("Error: --resume, --checkpoint-bucket and --checkpoint-interval need --checkpoint.", err=True)
         raise typer.Exit(1)
 
-    ensure_job_inputs(yaml_path, options.gpu_util)
     task = yaml.safe_load(yaml_path.read_text()) or {}
     explicit_region = _explicit_aws_region(task)
 
@@ -1819,7 +1817,9 @@ def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
 
 
 def run_cmd(
-    yaml_path: Path = typer.Argument(..., help="Path to SkyPilot-style job YAML"),
+    yaml_path: Path = typer.Argument(
+        ..., exists=True, dir_okay=False, help="Path to SkyPilot-style job YAML",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print patched YAML only, do not launch"),
     no_exec: bool = typer.Option(False, "--no-exec", help="Pick region and patch YAML but skip launch"),
     skip_preflight: bool = typer.Option(
@@ -1836,7 +1836,7 @@ def run_cmd(
     registry_path: Path | None = typer.Option(None, "--registry", help="Override path to registry JSON"),
     gpu_util: float | None = typer.Option(
         None,
-        "--gpu-util",
+        "--gpu-util", min=0.0, max=1.0,
         help="Observed GPU utilization in [0, 1] for the power model.",
     ),
     nvidia_smi: bool = typer.Option(
