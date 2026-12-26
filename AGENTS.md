@@ -26,7 +26,7 @@ If docs and code disagree, **fix the doc or the code in the same PR**—do not l
 **Boundaries.**
 
 - **`carbonsight_core`**: no Typer/Rich/FastAPI imports in domain modules. Config/env loading via existing `config` patterns is OK.
-- **CLI**: parsing, UX, subprocess (e.g. SkyPilot), optional host probes (e.g. `nvidia-smi`).
+- **CLI**: parsing, UX, subprocess (e.g. SkyPilot).
 - **API**: HTTP shapes, request validation, wiring to core.
 
 **Changes should be minimal.** Touch only what the task needs. No drive-by refactors, no “cleanup” in unrelated files, no new markdown files unless the user asked for documentation.

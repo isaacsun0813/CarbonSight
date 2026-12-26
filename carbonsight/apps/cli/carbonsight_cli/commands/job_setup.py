@@ -29,7 +29,6 @@ from carbonsight_core.hosted import HostedApi, HostedError, HostedRankingService
 from carbonsight_core.mapping.registry import DEFAULT_REGISTRY_PATH, Registry
 from carbonsight_core.models import ExcludedRegion, ForecastWindow, JobSpec, RegionRanking
 from carbonsight_core.region_ranking import AwsRegionRankingService
-from carbonsight_core.telemetry.nvidia_smi import sample_mean_gpu_utilization_from_nvidia_smi
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
 
@@ -175,7 +174,7 @@ def strip_carbonsight_only_yaml_keys(data: dict) -> dict:
 def job_spec_from_sky_yaml(path: Path, *, task: dict | None = None) -> JobSpec:
     """SkyPilot-style YAML → JobSpec.
 
-    GPU utilization for the power model is set via CLI ``--gpu-util`` or ``--nvidia-smi``.
+    GPU utilization for the power model is set via CLI ``--gpu-util``.
     """
     data = task if task is not None else (yaml.safe_load(path.read_text()) or {})
     resources = data.get("resources") or {}
@@ -221,26 +220,6 @@ def job_spec_from_sky_yaml(path: Path, *, task: dict | None = None) -> JobSpec:
     )
 
 
-def apply_gpu_telemetry_cli(
-    job: JobSpec,
-    *,
-    gpu_util: float | None,
-    nvidia_smi: bool,
-) -> tuple[JobSpec, bool]:
-    """Apply CLI GPU telemetry. Returns ``(job, nvidia_smi_failed)``.
-
-    Precedence: ``--gpu-util`` overrides ``--nvidia-smi``; otherwise power model samples 0.6–0.9.
-    """
-    if gpu_util is not None:
-        return job.model_copy(update={"gpu_utilization": gpu_util}), False
-    if nvidia_smi:
-        u = sample_mean_gpu_utilization_from_nvidia_smi()
-        if u is None:
-            return job, True
-        return job.model_copy(update={"gpu_utilization": u}), False
-    return job, False
-
-
 def resolve_live_aws_pricing(
     config: Config,
     *,
@@ -259,9 +238,9 @@ def resolve_live_aws_pricing(
 
 
 def load_job_spec(
-    yaml_path: Path, *, gpu_util: float | None, nvidia_smi: bool, task: dict | None = None,
+    yaml_path: Path, *, gpu_util: float | None, task: dict | None = None,
 ) -> JobSpec:
-    """Load the ``JobSpec`` and apply CLI GPU telemetry, warning if sampling failed."""
+    """Load the ``JobSpec`` and apply ``--gpu-util``."""
     try:
         job = job_spec_from_sky_yaml(yaml_path, task=task)
         require_aws_shape(job)
@@ -269,13 +248,8 @@ def load_job_spec(
     except ValueError as err:
         typer.echo(f"Error: {err}", err=True)
         raise typer.Exit(1) from err
-    job, nvidia_failed = apply_gpu_telemetry_cli(job, gpu_util=gpu_util, nvidia_smi=nvidia_smi)
-    if nvidia_failed:
-        typer.echo(
-            "Warning: --nvidia-smi could not read utilization (no GPU driver here?). "
-            "Using default sampled GPU power.",
-            err=True,
-        )
+    if gpu_util is not None:
+        job = job.model_copy(update={"gpu_utilization": gpu_util})
     if not job.has_duration_estimate:
         typer.echo(
             "Runtime unknown: carbon and cost estimates compare one hour of execution, "

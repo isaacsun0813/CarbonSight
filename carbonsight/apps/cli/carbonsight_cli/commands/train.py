@@ -108,7 +108,6 @@ def train_cmd(
         "--gpu-util", min=0.0, max=1.0,
         help="GPU utilization in [0, 1] for the power model.",
     ),
-    nvidia_smi: bool = typer.Option(False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi"),
     spot: bool | None = typer.Option(
         None,
         "--spot/--no-spot",
@@ -209,7 +208,6 @@ def train_cmd(
                     max_cost_premium=max_cost_premium,
                     registry_path=registry_path,
                     gpu_util=gpu_util,
-                    nvidia_smi=nvidia_smi,
                     use_spot=spot,
                     max_delay=max_delay,
                     db_path=db_path,
@@ -233,7 +231,6 @@ def train_cmd(
                 registry_path=registry_path,
                 max_cost_premium=max_cost_premium,
                 gpu_util=gpu_util,
-                nvidia_smi=nvidia_smi,
                 live_pricing=live_pricing,
                 static_pricing=static_pricing,
                 use_spot=spot,

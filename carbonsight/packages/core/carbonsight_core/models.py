@@ -27,7 +27,7 @@ class JobSpec(BaseModel):
     gpu_utilization: float | None = Field(
         default=None,
         description=(
-            "Observed GPU utilization in [0, 1] (e.g. from nvidia-smi). "
+            "Observed GPU utilization in [0, 1]. "
             "When set, GPU draw uses this value instead of sampling utilization."
         ),
     )

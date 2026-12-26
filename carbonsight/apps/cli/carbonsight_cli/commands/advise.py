@@ -76,14 +76,13 @@ def run_advise(
     registry_path: Path | None = None,
     max_cost_premium: float | None = None,
     gpu_util: float | None = None,
-    nvidia_smi: bool = False,
     live_pricing: bool = False,
     static_pricing: bool = False,
     use_spot: bool | None = None,
     default_spot: bool = False,
 ) -> None:
     """Shared implementation for ``advise`` and ``train``."""
-    job = load_job_spec(yaml_path, gpu_util=gpu_util, nvidia_smi=nvidia_smi)
+    job = load_job_spec(yaml_path, gpu_util=gpu_util)
     reg = load_registry(resolve_registry_file(registry_path))
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
@@ -141,11 +140,6 @@ def advise(
         "--gpu-util", min=0.0, max=1.0,
         help="Observed GPU utilization in [0, 1] for the power model.",
     ),
-    nvidia_smi: bool = typer.Option(
-        False,
-        "--nvidia-smi",
-        help="Sample GPU utilization from nvidia-smi on this machine (overrides YAML when successful).",
-    ),
     live_pricing: bool = typer.Option(
         False,
         "--live-pricing",
@@ -170,7 +164,6 @@ def advise(
         registry_path=registry_path,
         max_cost_premium=max_cost_premium,
         gpu_util=gpu_util,
-        nvidia_smi=nvidia_smi,
         live_pricing=live_pricing,
         static_pricing=static_pricing,
         use_spot=spot,

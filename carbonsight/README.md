@@ -86,7 +86,7 @@ the monitor exits at the deadline and leaves an unfinished cluster running with 
 Durations, including `--max-delay`, combine `d`, `h`, `m` and `s` in that order, such as
 `1h30m`, `1d` or `45s`. A number without a unit is rejected.
 
-CarbonSight reads `duration` and `carbonsight.*` for estimates/planning, then **strips** those keys before SkyPilot launch. GPU power: pass `--gpu-util 0.75` or `--nvidia-smi` on the CLI (not stored in YAML).
+CarbonSight reads `duration` and `carbonsight.*` for estimates/planning, then **strips** those keys before SkyPilot launch. GPU power: pass `--gpu-util 0.75` on the CLI (not stored in YAML).
 
 GPU power limits come from the source-linked
 [hardware catalog](https://github.com/isaacsun0813/CarbonSight/blob/main/carbonsight/packages/core/carbonsight_core/estimator/gpu_power_specs.json).
@@ -142,7 +142,7 @@ carbonsight train path/to/train.py --launch --yes       # launch with SkyPilot
 
 Defaults: `T4:1`, unknown runtime, CPUs and memory left to the instance. Override with `--accelerators`, `--duration`, `--cpus`, `--memory`, `--name`.
 
-Optional: `--gpu-util 0.72` or `--nvidia-smi` to anchor GPU power (see `examples/skypilot/train.yaml` comments).
+Optional: `--gpu-util 0.72` if you know how busy the GPU will be.
 
 ### Prices
 

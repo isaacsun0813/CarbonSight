@@ -51,7 +51,6 @@ def run_static_plan(
     max_cost_premium: float | None = None,
     registry_path: Path | None = None,
     gpu_util: float | None = None,
-    nvidia_smi: bool = False,
     live_pricing: bool = False,
     static_pricing: bool = False,
     json_out: bool = False,
@@ -73,7 +72,7 @@ def run_static_plan(
         typer.echo("Error: finish-by must be in the future.", err=True)
         raise typer.Exit(1)
 
-    job = load_job_spec(yaml_path, gpu_util=gpu_util, nvidia_smi=nvidia_smi)
+    job = load_job_spec(yaml_path, gpu_util=gpu_util)
 
     if not job.has_duration_estimate:
         typer.echo("Error: plan-static requires an explicit estimated duration.", err=True)
@@ -177,9 +176,6 @@ def plan_static_cmd(
     gpu_util: float | None = typer.Option(
         None, "--gpu-util", min=0.0, max=1.0, help="Observed GPU utilization in [0, 1].",
     ),
-    nvidia_smi: bool = typer.Option(
-        False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi.",
-    ),
     live_pricing: bool = typer.Option(
         False, "--live-pricing", help="Use your account's live AWS prices (the default).",
     ),
@@ -200,7 +196,6 @@ def plan_static_cmd(
         max_cost_premium=max_cost_premium,
         registry_path=registry_path,
         gpu_util=gpu_util,
-        nvidia_smi=nvidia_smi,
         live_pricing=live_pricing,
         static_pricing=static_pricing,
         json_out=json_out,

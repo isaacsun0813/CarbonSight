@@ -107,7 +107,7 @@ def expected_it_power_w(job: JobSpec) -> float:
 
 
 def _sample_u_gpu(job: JobSpec, rng: random.Random) -> float:
-    """GPU utilization factor for the power curve; fixed when telemetry is present."""
+    """GPU utilization factor for the power curve; fixed when the job sets it."""
     if job.gpu_utilization is not None:
         return job.gpu_utilization
     return rng.uniform(0.6, 0.9)

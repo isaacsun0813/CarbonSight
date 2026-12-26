@@ -87,7 +87,7 @@ def validate(
     registry_path = resolve_registry_file(registry_path)
 
     config = load_config(live_pricing=False, static_pricing=False)
-    if not config.watttime_username or not config.watttime_password:
+    if not config.has_watttime_login:
         skip_msg = (
             "Set WATTTIME_USERNAME and WATTTIME_PASSWORD to validate against live API."
         )
