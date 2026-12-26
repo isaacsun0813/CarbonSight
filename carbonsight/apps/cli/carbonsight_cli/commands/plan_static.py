@@ -20,7 +20,6 @@ from carbonsight_core.watttime import WattTimeClient
 
 from carbonsight_cli.commands.job_setup import (
     carbonsight_block_from_yaml,
-    ensure_job_inputs,
     load_config,
     load_job_spec,
     load_prices,
@@ -52,14 +51,11 @@ def run_static_plan(
     max_cost_premium: float | None = None,
     registry_path: Path | None = None,
     gpu_util: float | None = None,
-    nvidia_smi: bool = False,
     live_pricing: bool = False,
     static_pricing: bool = False,
     json_out: bool = False,
 ) -> None:
     """Run the experimental one-shot planner without launching or patching a task."""
-    ensure_job_inputs(yaml_path, gpu_util)
-
     carbonsight_block = carbonsight_block_from_yaml(yaml_path)
     effective_finish_by = resolve_finish_by(
         finish_by, yaml_path, carbonsight_block=carbonsight_block,
@@ -76,7 +72,7 @@ def run_static_plan(
         typer.echo("Error: finish-by must be in the future.", err=True)
         raise typer.Exit(1)
 
-    job = load_job_spec(yaml_path, gpu_util=gpu_util, nvidia_smi=nvidia_smi)
+    job = load_job_spec(yaml_path, gpu_util=gpu_util)
 
     if not job.has_duration_estimate:
         typer.echo("Error: plan-static requires an explicit estimated duration.", err=True)
@@ -151,7 +147,9 @@ def run_static_plan(
 
 
 def plan_static_cmd(
-    yaml_path: Path = typer.Option(..., "--yaml", "-y", help="Path to task YAML"),
+    yaml_path: Path = typer.Option(
+        ..., "--yaml", "-y", exists=True, dir_okay=False, help="Path to task YAML",
+    ),
     finish_by: str | None = typer.Option(
         None,
         "--finish-by",
@@ -176,10 +174,7 @@ def plan_static_cmd(
         None, "--registry", help="Override path to registry JSON",
     ),
     gpu_util: float | None = typer.Option(
-        None, "--gpu-util", help="Observed GPU utilization in [0, 1].",
-    ),
-    nvidia_smi: bool = typer.Option(
-        False, "--nvidia-smi", help="Sample GPU utilization from nvidia-smi.",
+        None, "--gpu-util", min=0.0, max=1.0, help="Observed GPU utilization in [0, 1].",
     ),
     live_pricing: bool = typer.Option(
         False, "--live-pricing", help="Use your account's live AWS prices (the default).",
@@ -201,7 +196,6 @@ def plan_static_cmd(
         max_cost_premium=max_cost_premium,
         registry_path=registry_path,
         gpu_util=gpu_util,
-        nvidia_smi=nvidia_smi,
         live_pricing=live_pricing,
         static_pricing=static_pricing,
         json_out=json_out,

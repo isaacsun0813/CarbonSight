@@ -12,7 +12,9 @@
 - Docker Compose no longer starts Postgres, and publishes the API on `127.0.0.1` only.
 - A GPU count that AWS does not sell, such as `A100:1`, is rejected.
 - `train` defaults to `T4:1` and leaves CPUs and memory to the instance.
-- When WattTime refuses a new token too, `advise`, `run` with a pinned region and `mappings validate` stop with exit 1 instead of skipping regions.
+- When WattTime refuses a new token too, `advise`, `run` with a pinned region, `mappings validate` and `mappings refresh` stop with exit 1 instead of skipping regions.
+- `--nvidia-smi` is removed. It measured the GPU of the machine you typed on, not the one the job runs on. Use `--gpu-util` if you know the number.
+- A missing job file or a `--gpu-util` outside 0 to 1 exits 2, like other bad arguments, instead of 1.
 - `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
 
 ### Added

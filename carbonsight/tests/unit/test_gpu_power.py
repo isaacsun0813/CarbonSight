@@ -1,4 +1,4 @@
-"""GPU utilization telemetry: nvidia-smi parsing and power model integration."""
+"""GPU utilization and power limits in the power model."""
 
 import math
 import random
@@ -16,7 +16,6 @@ from carbonsight_core.estimator.power_model import (
     sample_power_params,
 )
 from carbonsight_core.models import JobSpec
-from carbonsight_core.telemetry.nvidia_smi import parse_nvidia_smi_utilization_csv
 
 
 def _mock_wt():
@@ -25,17 +24,6 @@ def _mock_wt():
     wt = MagicMock()
     wt.get_forecast.side_effect = AssertionError("HTTP should not be called when moer_override is set")
     return wt
-
-
-class TestNvidiaSmiParse:
-    def test_single_gpu(self) -> None:
-        assert parse_nvidia_smi_utilization_csv("45\n") == [45.0]
-
-    def test_multi_gpu_mean_ready(self) -> None:
-        assert parse_nvidia_smi_utilization_csv("0\n100\n50\n") == [0.0, 100.0, 50.0]
-
-    def test_ignores_garbage_lines(self) -> None:
-        assert parse_nvidia_smi_utilization_csv("12\nnot_a_number\n3") == [12.0, 3.0]
 
 
 class TestPowerModelGpuUtilization:
@@ -62,7 +50,7 @@ class TestPowerModelGpuUtilization:
         assert a == b
         assert 0.6 <= a <= 0.9
 
-    def test_telemetry_narrows_mc_spread_vs_default(self) -> None:
+    def test_fixed_utilization_narrows_mc_spread_vs_default(self) -> None:
         """Fixed GPU util removes u_gpu variance; p90-p10 band should shrink materially."""
         base = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         fixed = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0, gpu_utilization=0.75)

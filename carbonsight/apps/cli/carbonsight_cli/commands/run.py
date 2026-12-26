@@ -76,7 +76,6 @@ from carbonsight_core.watttime import MAX_FORECAST_HOURS, WattTimeClient, WattTi
 from carbonsight_cli.commands.job_setup import (
     build_ranking_service,
     carbonsight_block_from_task,
-    ensure_job_inputs,
     forecast_window_line,
     load_config,
     load_job_spec,
@@ -1140,7 +1139,6 @@ class LaunchOptions:
     max_cost_premium: float | None = None
     registry_path: Path | None = None
     gpu_util: float | None = None
-    nvidia_smi: bool = False
     use_spot: bool | None = None
     max_delay: str = "0h"
     db_path: Path | None = None
@@ -1319,12 +1317,11 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         typer.echo("Error: --resume, --checkpoint-bucket and --checkpoint-interval need --checkpoint.", err=True)
         raise typer.Exit(1)
 
-    ensure_job_inputs(yaml_path, options.gpu_util)
     task = yaml.safe_load(yaml_path.read_text()) or {}
     explicit_region = _explicit_aws_region(task)
 
     job = load_job_spec(
-        yaml_path, gpu_util=options.gpu_util, nvidia_smi=options.nvidia_smi, task=task,
+        yaml_path, gpu_util=options.gpu_util, task=task,
     )
     try:
         max_delay_hours = parse_duration_hours(options.max_delay)
@@ -1819,7 +1816,9 @@ def run_launch(yaml_path: Path, options: LaunchOptions) -> None:
 
 
 def run_cmd(
-    yaml_path: Path = typer.Argument(..., help="Path to SkyPilot-style job YAML"),
+    yaml_path: Path = typer.Argument(
+        ..., exists=True, dir_okay=False, help="Path to SkyPilot-style job YAML",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Print patched YAML only, do not launch"),
     no_exec: bool = typer.Option(False, "--no-exec", help="Pick region and patch YAML but skip launch"),
     skip_preflight: bool = typer.Option(
@@ -1836,13 +1835,8 @@ def run_cmd(
     registry_path: Path | None = typer.Option(None, "--registry", help="Override path to registry JSON"),
     gpu_util: float | None = typer.Option(
         None,
-        "--gpu-util",
+        "--gpu-util", min=0.0, max=1.0,
         help="Observed GPU utilization in [0, 1] for the power model.",
-    ),
-    nvidia_smi: bool = typer.Option(
-        False,
-        "--nvidia-smi",
-        help="Sample GPU utilization from nvidia-smi on this machine (overrides YAML when successful).",
     ),
     spot: bool | None = typer.Option(
         None,
@@ -1945,7 +1939,6 @@ def run_cmd(
             max_cost_premium=max_cost_premium,
             registry_path=registry_path,
             gpu_util=gpu_util,
-            nvidia_smi=nvidia_smi,
             use_spot=spot,
             max_delay=max_delay,
             db_path=db_path,

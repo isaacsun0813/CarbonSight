@@ -117,7 +117,7 @@ def test_zero_job_duration_exits_with_one_line(tmp_path: Path, capsys) -> None:
     data["duration"] = "0h"
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(typer.Exit) as excinfo:
-        load_job_spec(path, gpu_util=None, nvidia_smi=False)
+        load_job_spec(path, gpu_util=None)
     assert excinfo.value.exit_code == 1
     [line] = capsys.readouterr().err.strip().splitlines()
     assert "Invalid duration '0h'" in line
@@ -152,9 +152,9 @@ def test_yaml_power_limit_overrides_the_catalog_but_not_what_aws_sells(tmp_path:
     data = yaml.safe_load(path.read_text())
     data["resources"]["accelerators"] = "T4:1"
     path.write_text(yaml.safe_dump(data))
-    assert gpu_power_limit_w(load_job_spec(path, gpu_util=None, nvidia_smi=False)) == 72
+    assert gpu_power_limit_w(load_job_spec(path, gpu_util=None)) == 72
 
     data["resources"]["accelerators"] = "future-gpu:1"
     path.write_text(yaml.safe_dump(data))
     with pytest.raises(typer.Exit):
-        load_job_spec(path, gpu_util=None, nvidia_smi=False)
+        load_job_spec(path, gpu_util=None)

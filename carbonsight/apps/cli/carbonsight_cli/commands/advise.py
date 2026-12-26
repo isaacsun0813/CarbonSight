@@ -11,7 +11,6 @@ from rich.table import Table
 
 from carbonsight_cli.commands.job_setup import (
     build_ranking_service,
-    ensure_job_inputs,
     forecast_window_line,
     load_config,
     load_job_spec,
@@ -77,16 +76,13 @@ def run_advise(
     registry_path: Path | None = None,
     max_cost_premium: float | None = None,
     gpu_util: float | None = None,
-    nvidia_smi: bool = False,
     live_pricing: bool = False,
     static_pricing: bool = False,
     use_spot: bool | None = None,
     default_spot: bool = False,
 ) -> None:
     """Shared implementation for ``advise`` and ``train``."""
-    ensure_job_inputs(yaml_path, gpu_util)
-
-    job = load_job_spec(yaml_path, gpu_util=gpu_util, nvidia_smi=nvidia_smi)
+    job = load_job_spec(yaml_path, gpu_util=gpu_util)
     reg = load_registry(resolve_registry_file(registry_path))
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
@@ -125,7 +121,9 @@ def run_advise(
 
 
 def advise(
-    yaml_path: Path = typer.Option(..., "--yaml", "-y", help="Path to SkyPilot-style job YAML"),
+    yaml_path: Path = typer.Option(
+        ..., "--yaml", "-y", exists=True, dir_okay=False, help="Path to SkyPilot-style job YAML",
+    ),
     explain: bool = typer.Option(False, "--explain", help="Show top drivers"),
     json_out: bool = typer.Option(False, "--json", help="Output machine-readable JSON"),
     registry_path: Path | None = typer.Option(None, "--registry", help="Path to mapping registry JSON"),
@@ -139,13 +137,8 @@ def advise(
     ),
     gpu_util: float | None = typer.Option(
         None,
-        "--gpu-util",
+        "--gpu-util", min=0.0, max=1.0,
         help="Observed GPU utilization in [0, 1] for the power model.",
-    ),
-    nvidia_smi: bool = typer.Option(
-        False,
-        "--nvidia-smi",
-        help="Sample GPU utilization from nvidia-smi on this machine (overrides YAML when successful).",
     ),
     live_pricing: bool = typer.Option(
         False,
@@ -171,7 +164,6 @@ def advise(
         registry_path=registry_path,
         max_cost_premium=max_cost_premium,
         gpu_util=gpu_util,
-        nvidia_smi=nvidia_smi,
         live_pricing=live_pricing,
         static_pricing=static_pricing,
         use_spot=spot,

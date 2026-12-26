@@ -363,17 +363,10 @@ def test_validate_sky_raises_exit_zero_on_success(harness) -> None:
     assert not _runs(yaml_path)
 
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"poll_seconds": 0},
-        {"gpu_util": 1.5},
-    ],
-)
-def test_validation_exits(harness, overrides) -> None:
+def test_zero_poll_seconds_exits(harness) -> None:
     yaml_path, _calls = harness
     with pytest.raises(typer.Exit) as excinfo:
-        _run(yaml_path, **overrides)
+        _run(yaml_path, poll_seconds=0)
     assert excinfo.value.exit_code == 1
 
 
@@ -384,14 +377,6 @@ def test_bad_max_delay_exits_before_any_watttime_call(harness, monkeypatch, caps
         _run(yaml_path, max_delay="bogus")
     assert excinfo.value.exit_code == 1
     assert "Invalid duration 'bogus'" in capsys.readouterr().err
-
-
-def test_missing_yaml_exits(tmp_path: Path) -> None:
-    with pytest.raises(typer.Exit) as excinfo:
-        run_mod.run_launch(
-            tmp_path / "nope.yaml", run_mod.LaunchOptions(checkpoint=False)
-        )
-    assert excinfo.value.exit_code == 1
 
 
 def test_empty_estimates_exits(harness, monkeypatch) -> None:

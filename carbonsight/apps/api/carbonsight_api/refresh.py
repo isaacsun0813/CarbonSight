@@ -89,7 +89,7 @@ async def _every(seconds: float, job: Callable[[], None]) -> None:
 
 def start_refreshing(data: ServerData, config: Config) -> list[asyncio.Task]:
     watt_time = None
-    if config.watttime_username and config.watttime_password:
+    if config.has_watttime_login:
         # The next pass is the retry, so that a struggling WattTime is not asked again at once.
         watt_time = WattTimeClient(replace(config, max_retries=0))
     return [

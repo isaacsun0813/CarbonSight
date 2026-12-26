@@ -27,12 +27,12 @@ The model covers each node's IT power:
 | Part | Assumption |
 |---|---|
 | GPU | Idle is 10% of the card's published maximum board power, rising linearly with utilization |
-| GPU utilization | Sampled uniformly from 60–90%, unless `--gpu-util` or `--nvidia-smi` supplies it |
+| GPU utilization | Sampled uniformly from 60–90%, unless `--gpu-util` supplies it |
 | CPU | 30 W idle to 150 W per 8 vCPUs, utilization sampled from 40–60% |
 | Memory | 0.4 W per GiB; 40 GiB per GPU if the job does not say |
 | Base and network | 200 W and 20 W per node |
 
-These are assumptions, not measurements. Maximum board power comes from [`gpu_power_specs.json`](../carbonsight/packages/core/carbonsight_core/estimator/gpu_power_specs.json), which links each vendor source and records its review date. An L4 is 72 W and AWS's A10G is 300 W. Unqualified `A100`, `V100`, `H100` and `H200` take the highest cataloged variant. An unknown GPU needs `carbonsight.gpu_power_limit_w` in the job YAML (`gpu_power_limit_w` in the API). To update the catalog, check the vendor document, keep exact variant names, update `reviewed_on` and run `tests/unit/test_gpu_telemetry.py`.
+These are assumptions, not measurements. Maximum board power comes from [`gpu_power_specs.json`](../carbonsight/packages/core/carbonsight_core/estimator/gpu_power_specs.json), which links each vendor source and records its review date. An L4 is 72 W and AWS's A10G is 300 W. Unqualified `A100`, `V100`, `H100` and `H200` take the highest cataloged variant. An unknown GPU needs `carbonsight.gpu_power_limit_w` in the job YAML (`gpu_power_limit_w` in the API). To update the catalog, check the vendor document, keep exact variant names, update `reviewed_on` and run `tests/unit/test_gpu_power.py`.
 
 ## What is excluded
 
