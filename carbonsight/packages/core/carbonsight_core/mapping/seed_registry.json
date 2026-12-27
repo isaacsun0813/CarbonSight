@@ -81,7 +81,7 @@
       "sites": [
         { "site_id": "london-1", "provider": "aws", "region_code": "eu-west-2", "lat": 51.5074, "lon": -0.1278, "source_type": "official" }
       ],
-      "wt_regions": [{ "wt_region": "UK", "weight": 1.0 }],
+      "wt_regions": [{ "wt_region": "UK_ENGLAND_LONDON", "weight": 1.0 }],
       "s_source": 1.0, "s_geo": 0.8, "s_wt_stability": 1.0, "s_recency": 0.8
     },
     {
