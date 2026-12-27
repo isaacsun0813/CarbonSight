@@ -40,8 +40,8 @@ def test_no_carbon_data_anywhere_is_an_error():
         MissingDataPolicy().apply([_row("a", None), _row("b", None)], RankingRequest())
 
 
-@pytest.mark.parametrize(("premium", "kept"), [(0.2, ["green", "cheap"]), (-0.5, ["pricey"])])
-def test_cost_ceiling_ranks_greenest_and_never_empties(premium, kept):
+@pytest.mark.parametrize(("premium", "kept"), [(0.2, ["cheap", "green"]), (-0.5, ["pricey"])])
+def test_cost_ceiling_drops_expensive_rows_and_never_empties(premium, kept):
     rows = [_row("cheap", 3.0, 10), _row("pricey", 1.0, 20), _row("green", 2.0, 11)]
     visible, excluded = CostCeilingPolicy().apply(rows, RankingRequest(max_cost_premium=premium))
     assert [row.cloud_region for row in visible] == kept
@@ -62,6 +62,14 @@ def test_failed_region_is_excluded_and_cannot_outrank_a_real_one():
     ranking = service.rank(JobSpec(gpu_type="H100"), RankingRequest(max_cost_premium=1.0))
     assert [row.cloud_region for row in ranking.regions] == ["eu-north-1"]
     assert [(e.region, e.rule, e.reason) for e in ranking.excluded] == [("us-east-1", "missing_data", "boom")]
+
+
+def test_rank_sorts_greenest_first_without_any_policy(monkeypatch):
+    service = AwsRegionRankingService(down_and_up_registry(), SimpleNamespace(get_forecast=None), policies=())
+    rows = [_row("dirty", 3.0), _row("green", 1.0), _row("middle", 2.0)]
+    monkeypatch.setattr(AwsRegionRankingService, "collect_estimates", lambda *args, **kwargs: rows)
+    ranking = service.rank(JobSpec(gpu_type="H100"), RankingRequest())
+    assert [row.cloud_region for row in ranking.regions] == ["green", "middle", "dirty"]
 
 
 def test_bad_login_stops_after_one_attempt():
