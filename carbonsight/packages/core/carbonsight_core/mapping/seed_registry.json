@@ -41,12 +41,11 @@
       "region_code": "us-west-2",
       "display_name": "US West (Oregon)",
       "country": "USA",
-      "source_url": "https://docs.aws.amazon.com/general/latest/gr/rande.html",
+      "source_url": "https://github.com/isaacsun0813/CarbonSight/issues/66#issuecomment-8127802169",
       "sites": [
-        { "site_id": "boardman-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.8399, "lon": -119.7006, "source_type": "official" },
-        { "site_id": "umatilla-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.9174, "lon": -119.3425, "source_type": "official" }
+        { "site_id": "boardman-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.8399, "lon": -119.7006, "source_type": "official" }
       ],
-      "wt_regions": [{ "wt_region": "BPA", "weight": 0.5 }, { "wt_region": "PACW", "weight": 0.5 }],
+      "wt_regions": [{ "wt_region": "BPA", "weight": 1.0 }],
       "s_source": 1.0, "s_geo": 0.8, "s_wt_stability": 1.0, "s_recency": 0.8
     },
     {
