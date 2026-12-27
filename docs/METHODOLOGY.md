@@ -46,7 +46,9 @@ CarbonSight samples utilization 1,000 times, reuses the samples for every region
 
 ## Which grid a region is on
 
-`seed_registry.json` maps each AWS region to one or more WattTime grids by hand. The site coordinates behind it are hand-entered and their source is unrecorded. **No mapping has been verified**, and none is labeled High confidence.
+`seed_registry.json` maps each AWS region to one or more WattTime grids by hand. The site coordinates behind it are hand-entered and approximate, because AWS does not publish exact sites. All mappings matched WattTime's live answer on 2026-12-27. **That checks the grid for our coordinates, not the coordinates themselves.**
+
+`us-west-2` uses two sites, Boardman and Umatilla, because AWS's Oregon data centers are in Morrow and Umatilla counties. They are on different grids, and the equal split between them is an assumption.
 
 Confidence is `0.35 × source + 0.25 × geography + 0.25 × grid stability + 0.15 × recency`, each from 0 to 1. Recency is 1 up to 90 days after the oldest site verification, 0.5 up to 365 days, otherwise 0. `carbonsight mappings validate` compares stored grids with WattTime's answer for each site.
 

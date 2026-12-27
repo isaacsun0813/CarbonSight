@@ -42,5 +42,6 @@
 
 ### Fixed
 
+- `eu-west-2`, `us-east-2` and `us-west-2` use WattTime's current grids. London was always skipped, because its old grid no longer exists.
 - An installed package finds its region list outside a source checkout.
 - With `--checkpoint`, your whole `run` block runs, not only part of it.

@@ -5,7 +5,7 @@ CarbonSight ranks AWS regions by the estimated CO₂ of a GPU training job, usin
 **What is not proven yet:**
 
 - No live end-to-end run on real WattTime, SkyPilot and AWS has been done. The [runbook](docs/E2E_RUNBOOK.md) says how to do one. Tests use stand-ins for all three.
-- No region-to-grid mapping has been verified.
+- Each AWS region's grid matches WattTime's answer for our coordinates, but AWS does not publish exact sites, so the coordinates are approximate.
 - kg figures are estimates from a power model, not measurements, certified accounting or offsets.
 - Costs are public list prices, not your bill.
 - The hosted service is not deployed, so you need your own WattTime login.

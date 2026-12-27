@@ -159,7 +159,7 @@ Costs are the public list price of the instance your job runs on, without privat
 | | `--probe` opts in to billable Spot capacity probes before a Spot-enabled deadline launch with `run` or `train --launch` |
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
 | | `--checkpoint` mounts your S3 bucket and passes stop signals to your script (off by default); `--checkpoint-bucket`, `--resume RUN_ID` |
-| `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High`, and no shipped mapping is verified yet |
+| `carbonsight mappings validate [--json] [--strict]` | Compare stored `wt_regions` to live `region-from-loc` (mixture-aware); exit `1` on drift; skipped without creds. `--strict` (release check) also fails on skipped, unchecked or unverified regions. Unverified regions are never `High` |
 | `carbonsight mappings refresh [--write]` | Re-resolve WattTime regions from site coords; dry-run by default |
 | `carbonsight demo` | Rank a sample job over made-up grid values; no account or network |
 | `carbonsight plan-static --yaml FILE --finish-by TIME` | Print one region, start time and mode; launches nothing |

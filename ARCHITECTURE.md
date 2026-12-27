@@ -61,7 +61,7 @@ The CLI commands are in `apps/cli/carbonsight_cli/commands/`, `setup`'s checks i
 **Not tried on real services**
 
 - No live end-to-end run. The SkyPilot launch and polling paths are tested against fake runners only. See [docs/E2E_RUNBOOK.md](docs/E2E_RUNBOOK.md).
-- No region-to-grid mapping is verified.
+- The region-to-grid mappings match live WattTime, but their site coordinates are approximate.
 - No real Spot preemption has been tried with `--checkpoint`.
 - The Spot probe's error codes and its AMI and VPC assumptions are unverified. A probe bills real instances and needs `ec2:RunInstances`, `ec2:TerminateInstances` and `ssm:GetParameter`.
 - The hosted service is not deployed.
