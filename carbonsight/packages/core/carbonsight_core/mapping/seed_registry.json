@@ -21,7 +21,7 @@
       "sites": [
         { "site_id": "columbus-1", "provider": "aws", "region_code": "us-east-2", "lat": 39.9612, "lon": -82.9988, "source_type": "official" }
       ],
-      "wt_regions": [{ "wt_region": "PJM_EASTERN_OH", "weight": 1.0 }],
+      "wt_regions": [{ "wt_region": "PJM_SOUTHWEST_OH", "weight": 1.0 }],
       "s_source": 1.0, "s_geo": 0.8, "s_wt_stability": 1.0, "s_recency": 0.8
     },
     {
@@ -43,9 +43,10 @@
       "country": "USA",
       "source_url": "https://docs.aws.amazon.com/general/latest/gr/rande.html",
       "sites": [
-        { "site_id": "hillsboro-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.5229, "lon": -122.9898, "source_type": "official" }
+        { "site_id": "boardman-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.8399, "lon": -119.7006, "source_type": "official" },
+        { "site_id": "umatilla-1", "provider": "aws", "region_code": "us-west-2", "lat": 45.9174, "lon": -119.3425, "source_type": "official" }
       ],
-      "wt_regions": [{ "wt_region": "PACW", "weight": 1.0 }],
+      "wt_regions": [{ "wt_region": "BPA", "weight": 0.5 }, { "wt_region": "PACW", "weight": 0.5 }],
       "s_source": 1.0, "s_geo": 0.8, "s_wt_stability": 1.0, "s_recency": 0.8
     },
     {
