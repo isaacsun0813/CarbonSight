@@ -98,7 +98,7 @@ class AwsRegionRankingService:
     def rank(
         self, job: JobSpec, request: RankingRequest, *, use_spot: bool = False,
     ) -> RegionRanking:
-        """Estimate every eligible region, then apply the policies in order."""
+        """Estimate every eligible region, apply the policies in order, then sort greenest first."""
         excluded: list[ExcludedRegion] = []
         start = datetime.now(UTC)
         rows = self.collect_estimates(
@@ -114,6 +114,7 @@ class AwsRegionRankingService:
         for policy in self._policies:
             rows, dropped = policy.apply(rows, request)
             excluded += dropped
+        rows = sorted(rows, key=lambda row: row.expected_co2_kg_mean)
         window = ForecastWindow(
             start_utc=start,
             end_utc=start + timedelta(hours=job.duration_hours),
