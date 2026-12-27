@@ -223,7 +223,7 @@ Do the rest of this runbook in the new account, and never sign it in to a work s
     source env.sh
     ```
 
-    Note each region's WattTime grid: `us-west-1` = `CAISO_NORTH`, `us-west-2` = `PACW`, `us-east-1` = `PJM_DC`, `us-east-2` = `PJM_EASTERN_OH`. For other regions, run `carbonsight mappings validate --json`.
+    Note each region's WattTime grid: `us-west-1` = `CAISO_NORTH`, `us-west-2` = half `BPA`, half `PACW`, `us-east-1` = `PJM_DC`, `us-east-2` = `PJM_SOUTHWEST_OH`. For other regions, run `carbonsight mappings validate --json`.
 
 11. Request quota in both regions: 4 vCPUs each of G On-Demand and G Spot, and Standard On-Demand in `REGION_A` for the jobs controller. **This can take days.**
 
@@ -272,7 +272,7 @@ Purpose: prove that the installed package ranks and prices correctly. Cost: $0. 
    carbonsight mappings validate --strict
    ```
 
-   Good (expected, not yet seen): no drift for your two grids. **Exit code 1 is expected** while mappings are unverified, with `BLOCKER` lines saying so. Record them.
+   Good (seen on 2026-12-27): exit code 0, with every region OK.
 
 2. Live prices, on-demand then Spot:
 
