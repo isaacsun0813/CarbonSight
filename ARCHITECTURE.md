@@ -240,6 +240,28 @@ Implementation: `commands/run.py`.
 
 ---
 
+## Local run history and savings
+
+The CLI stores run history in SQLite at `~/.carbonsight/runs.db`. Override it
+with `--db` or `CARBONSIGHT_DB`. Opening an older database preserves its
+run values and Spot observations. Older rows without decision and observation
+provenance appear as legacy/unverified.
+
+`history` shows the decision, plan and observed outcome. `report` and
+`dashboard` compare verified completions, using identical run sets for each
+metric's observed and baseline sums. Cost and carbon can have different compared
+counts. Negative savings indicate a higher observed estimate. A zero baseline
+has no defined savings percentage. The dashboard's checkpoint panel shows a
+projection outside the savings totals.
+
+The baseline uses declared useful-work hours when supplied. For an unknown
+duration, a single uninterrupted observed task window can supply useful-work
+hours. Cost uses the frozen hourly price. For either duration basis, writes validate issuance by the decision time and
+forecast coverage over the full immediate window. History and reports read the
+saved carbon total. Updating the installed power model leaves saved results
+stable. Unknown-duration baseline totals are calculated once at completion
+and stored separately from the decision snapshot.
+
 ## Checkpoint resilience for spot training
 
 When `--spot` (default ON) and `--checkpoint` (default ON), CarbonSight wraps the training command with automatic checkpoint saving and resume. The flow:

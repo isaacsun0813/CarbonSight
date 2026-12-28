@@ -6,13 +6,19 @@ import math
 from pathlib import Path
 
 import typer
-from carbonsight_core.tracking import RunLedger, RunRecord
-from rich import box
+from carbonsight_core.tracking import (
+    LedgerSummary,
+    RunLedger,
+    RunRecord,
+    summarize_runs,
+)
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from carbonsight_cli.commands.history import run_history_table
+from carbonsight_cli.commands.report import savings_text
 from carbonsight_cli.commands.run import _resolve_db_path
 
 MEAN_SPOT_LIFETIME_HOURS = 4.0
@@ -25,58 +31,30 @@ def _preemption_prob(duration_hours: float) -> float:
 def _bar(value: float, max_val: float, width: int = 30) -> str:
     if max_val <= 0:
         return ""
-    filled = int(round(value / max_val * width))
+    filled = round(max(0, value) / max_val * width)
     return "█" * filled + "░" * (width - filled)
 
 
-def _pct_text(saved: float, baseline: float, *, invert: bool = False) -> Text:
-    if baseline <= 0:
-        return Text("--", style="dim")
-    pct = saved / baseline * 100.0
-    style = "green" if pct > 0 else ("red" if pct < 0 else "dim")
-    sign = "-" if not invert else "+"
-    return Text(f"{sign}{abs(pct):.0f}%", style=style)
-
-
-# ---------------------------------------------------------------------------
-# Sections
-# ---------------------------------------------------------------------------
-
-
-def _summary_panel(runs: list[RunRecord], summary) -> Panel:
-    grid = Table.grid(padding=(0, 6))
-    grid.add_column(justify="center")
-    grid.add_column(justify="center")
-    grid.add_column(justify="center")
-
-    co2 = Text()
-    co2.append(f"{summary.total_co2_saved_kg:.1f} kg\n", style="bold green")
-    co2.append(f"{summary.co2_saved_pct:.0f}% vs baseline", style="green")
-
-    cost = Text()
-    cost.append(f"${summary.total_cost_saved_usd:.2f}\n", style="bold cyan")
-    cost.append(f"{summary.cost_saved_pct:.0f}% vs baseline", style="cyan")
-
-    spot_n = sum(1 for r in runs if r.use_spot)
-    rtext = Text()
-    rtext.append(f"{summary.n_runs} runs\n", style="bold yellow")
-    rtext.append(f"{spot_n} on spot", style="yellow")
-
-    header = Table.grid(padding=(0, 6))
-    header.add_column(justify="center")
-    header.add_column(justify="center")
-    header.add_column(justify="center")
+def _summary_panel(summary: LedgerSummary) -> Panel:
+    header = Table.grid(padding=(0, 4))
+    for _ in range(3):
+        header.add_column(justify="center")
+    header.add_row("CARBON SAVED", "COST SAVED", "TRACKED")
+    carbon = savings_text(summary.total_co2_saved_kg, summary.co2_saved_pct, summary.n_carbon_compared, "kg")
+    cost = savings_text(summary.total_cost_saved_usd, summary.cost_saved_pct, summary.n_cost_compared, "USD")
     header.add_row(
-        Text("CARBON SAVED", style="bold dim"),
-        Text("COST SAVED", style="bold dim"),
-        Text("TRACKED", style="bold dim"),
+        f"{carbon}\n{summary.n_carbon_compared}/{summary.n_completed} compared",
+        f"{cost}\n{summary.n_cost_compared}/{summary.n_completed} compared",
+        f"{summary.n_runs} runs\n{summary.n_completed} observed completed",
     )
-    header.add_row(co2, cost, rtext)
-    return Panel(header, title="[bold]CarbonSight Dashboard[/bold]", border_style="green")
+    return Panel(header, title="CarbonSight Dashboard", border_style="green")
 
 
 def _checkpoint_panel(runs: list[RunRecord]) -> Panel | None:
-    spot_runs = [r for r in runs if r.use_spot]
+    spot_runs = [
+        r for r in runs if r.use_spot and r.duration_hours is not None
+        and r.estimated_co2_kg is not None and r.estimated_cost_usd is not None
+    ]
     if not spot_runs:
         return None
 
@@ -132,81 +110,37 @@ def _checkpoint_panel(runs: list[RunRecord]) -> Panel | None:
     return Panel(tbl, title="[bold]Checkpoint Resilience Impact[/bold] [dim](projected)[/dim]", border_style="magenta")
 
 
-def _history_table(runs: list[RunRecord]) -> Table:
-    tbl = Table(title="Run History", box=box.SIMPLE_HEAVY, row_styles=["", "dim"])
-    tbl.add_column("ID", style="dim", no_wrap=True)
-    tbl.add_column("Date", no_wrap=True)
-    tbl.add_column("Region", style="cyan", no_wrap=True)
-    tbl.add_column("GPU", no_wrap=True)
-    tbl.add_column("Hrs", justify="right")
-    tbl.add_column("Spot", justify="center")
-    tbl.add_column("CO2", justify="right", no_wrap=True)
-    tbl.add_column("Cost", justify="right", no_wrap=True)
-
-    for r in runs:
-        co2_pct = (r.baseline_co2_kg - r.estimated_co2_kg) / r.baseline_co2_kg * 100 if r.baseline_co2_kg else 0
-        cost_pct = (r.baseline_cost_usd - r.estimated_cost_usd) / r.baseline_cost_usd * 100 if r.baseline_cost_usd else 0
-
-        co2_cell = Text()
-        co2_cell.append(f"{r.estimated_co2_kg:.2f}kg ")
-        co2_cell.append(f"-{co2_pct:.0f}%", style="green" if co2_pct > 0 else "red")
-
-        cost_cell = Text()
-        cost_cell.append(f"${r.estimated_cost_usd:.0f} ")
-        cost_cell.append(f"-{cost_pct:.0f}%", style="green" if cost_pct > 0 else "red")
-
-        tbl.add_row(
-            r.run_id[:8],
-            r.created_utc.strftime("%m-%d %H:%M"),
-            r.cloud_region,
-            f"{r.gpu_type}x{r.gpu_count}",
-            f"{r.duration_hours:.0f}",
-            "[green]yes[/green]" if r.use_spot else "no",
-            co2_cell,
-            cost_cell,
-        )
-    return tbl
-
-
-def _carbon_bars(runs: list[RunRecord], summary) -> Panel:
-    lines: list[Text] = []
-
+def _carbon_bars(summary: LedgerSummary) -> Panel:
+    if not summary.n_carbon_compared:
+        return Panel("Immediate on-demand baseline comparison unavailable", title="Carbon Comparison")
     max_val = max(summary.total_baseline_co2_kg, summary.total_estimated_co2_kg, 0.01)
-
-    base_line = Text()
-    base_line.append("  Baseline (us-east-1)  ", style="dim")
-    base_line.append(_bar(summary.total_baseline_co2_kg, max_val), style="red")
-    base_line.append(f"  {summary.total_baseline_co2_kg:.1f} kg CO2", style="bold")
-    lines.append(base_line)
-
-    chosen_line = Text()
-    chosen_line.append("  Your runs (chosen)    ", style="dim")
-    chosen_line.append(_bar(summary.total_estimated_co2_kg, max_val), style="green")
-    chosen_line.append(f"  {summary.total_estimated_co2_kg:.1f} kg CO2", style="bold")
-    saved_pct = f"  -{summary.co2_saved_pct:.0f}%" if summary.co2_saved_pct > 0 else ""
-    chosen_line.append(saved_pct, style="bold green")
-    lines.append(chosen_line)
-
-    # Per-region breakdown if multiple regions used
-    regions: dict[str, float] = {}
-    for r in runs:
-        regions[r.cloud_region] = regions.get(r.cloud_region, 0) + r.estimated_co2_kg
-    if len(regions) > 1:
-        lines.append(Text(""))
-        for region, co2 in sorted(regions.items(), key=lambda x: x[1]):
-            rline = Text()
-            rline.append(f"  {region:<22}", style="cyan")
-            rline.append(_bar(co2, max_val), style="cyan")
-            rline.append(f"  {co2:.1f} kg", style="dim")
-            lines.append(rline)
-
-    body = Text("\n").join(lines)
-    return Panel(body, title="[bold]Carbon Comparison[/bold]", border_style="blue")
+    lines = [
+        f"Immediate on-demand baseline  {_bar(summary.total_baseline_co2_kg, max_val)}"
+        f"  {summary.total_baseline_co2_kg:.2f} kg",
+        f"Observed runs                 {_bar(summary.total_estimated_co2_kg, max_val)}"
+        f"  {summary.total_estimated_co2_kg:.2f} kg",
+    ]
+    return Panel(Text("\n".join(lines)), title="Carbon Comparison", border_style="blue")
 
 
-# ---------------------------------------------------------------------------
-# Command
-# ---------------------------------------------------------------------------
+def _regional_savings(runs: list[RunRecord]) -> Table | None:
+    by_region: dict[str, list[RunRecord]] = {}
+    for run in runs:
+        if run.status == "completed":
+            by_region.setdefault(run.actual_region or "Placement unavailable", []).append(run)
+    if not by_region:
+        return None
+    table = Table("Observed placement", "Carbon savings", "Cost savings", title="Savings by placement")
+    for region, rows in sorted(by_region.items()):
+        s = summarize_runs(rows)
+        carbon = savings_text(s.total_co2_saved_kg, s.co2_saved_pct, s.n_carbon_compared, "kg")
+        cost = savings_text(s.total_cost_saved_usd, s.cost_saved_pct, s.n_cost_compared, "USD")
+        table.add_row(
+            Text(region),
+            f"{carbon} ({s.n_carbon_compared}/{s.n_completed} compared)",
+            f"{cost} ({s.n_cost_compared}/{s.n_completed} compared)",
+        )
+    return table
 
 
 def dashboard_cmd(
@@ -216,9 +150,9 @@ def dashboard_cmd(
 ) -> None:
     """Visual dashboard of carbon/cost savings and checkpoint resilience impact."""
     console = Console()
-    ledger = RunLedger(_resolve_db_path(db_path))
-    runs = ledger.all()
-    summary = ledger.summary()
+    with RunLedger(_resolve_db_path(db_path)) as ledger:
+        runs = ledger.all()
+    summary = summarize_runs(runs)
 
     if not runs:
         console.print(Panel(
@@ -230,7 +164,7 @@ def dashboard_cmd(
         return
 
     console.print()
-    console.print(_summary_panel(runs, summary))
+    console.print(_summary_panel(summary))
     console.print()
 
     ckpt = _checkpoint_panel(runs)
@@ -238,7 +172,10 @@ def dashboard_cmd(
         console.print(ckpt)
         console.print()
 
-    console.print(_carbon_bars(runs, summary))
+    console.print(_carbon_bars(summary))
+    regional = _regional_savings(runs)
+    if regional is not None:
+        console.print(regional)
     console.print()
-    console.print(_history_table(runs))
+    console.print(run_history_table(runs))
     console.print()
