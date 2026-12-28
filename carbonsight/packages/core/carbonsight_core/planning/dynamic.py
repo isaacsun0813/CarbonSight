@@ -644,9 +644,11 @@ class DynamicJob:
         self,
         state: JobRuntimeState,
         decision: SchedulerDecision,
+        *,
+        provisioned_at: datetime | None = None,
     ) -> JobRuntimeState:
         """Branch D: launch the chosen (region, mode); state resumes after cold start."""
-        return self._launch(state, decision, event_type=DynamicEventType.LAUNCH)
+        return self._launch(state, decision, event_type=DynamicEventType.LAUNCH, provisioned_at=provisioned_at)
 
     def _launch(
         self,
@@ -654,6 +656,7 @@ class DynamicJob:
         decision: SchedulerDecision,
         *,
         event_type: DynamicEventType,
+        provisioned_at: datetime | None = None,
     ) -> JobRuntimeState:
         chosen = decision.chosen
         if chosen is None:
@@ -683,7 +686,7 @@ class DynamicJob:
         is_spot = chosen.mode == JobMode.SPOT
         if is_spot:
             # Only a spot launch says anything about spot availability.
-            self.trackers[chosen.region].record_probe(cold_end, available=True, source="launch")
+            self.trackers[chosen.region].record_probe(provisioned_at or cold_end, available=True, source="launch")
         self.spot_run_start = cold_end if is_spot else None
         self.spot_lifetime_budget = chosen.expected_lifetime_hours if is_spot else 0.0
         return JobRuntimeState(

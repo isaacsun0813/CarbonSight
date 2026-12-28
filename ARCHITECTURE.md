@@ -189,7 +189,7 @@ resources uses forecast carbon when GPU prices are unavailable.
 
 ### Dynamic planner (`finish_by`)
 
-When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and after an observed preemption or failed launch re-decides and relaunches (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
+When `carbonsight.finish_by` is set (or `--finish-by`), `run` first prints an advisory simulation (**`planning/plan_dynamic_job`**: greedy spot + idle/wait + Safety Net on-demand fallback against the deadline). A real launch then runs a **monitored event loop** in `run.py` driving **`planning/DynamicJob`**: it launches the chosen region/mode with unmanaged, detached `sky launch`, polls the job (`--poll-seconds`), and after a confirmed Spot preemption or capacity rejection re-decides and relaunches (checkpoint resume via the existing shim). Waiting for a greener window uses `--idle-tick-hours`. Cost and carbon in the printed trajectory are estimates; a job still running at the deadline is left up (the CLI prints `sky down <cluster>`). `--dry-run`, `--no-exec`, `--validate-sky` and `--sky-smoke` do not start the loop.
 
 **Spot lifetime prior (honesty).** The planner needs an expected spot lifetime per region. The baseline (`ASSUMED_SPOT_MEAN_LIFETIME_HOURS`, 4h) is a placeholder, **not** AWS data. The CLI labels whether estimates come from assumptions, pooled history, or regional history, and whether Advisor bands influence the prior. Preemptions in the advisory simulation are labeled "simulated preemption" and are never recorded. Real observations accumulate in a local SQLite table (`spot_observations`, default `~/.carbonsight/runs.db`, override `--db` / `CARBONSIGHT_DB`; module `carbonsight_core/spot_history.py`, no auth beyond a stub `StoreAuthenticator`): spot launch results (`launch`), observed preemptions (`preemption`) and probes (`probe`). On the next run that history is replayed into the survival model (`planning/survival.py`); a streak is closed as right-censored, not chained, when the run changes or an optional max gap is exceeded. Lifetime buckets default to 0.25h; that resolution does not establish the precision of sparse observations. Confirmed capacity failures count as unavailable. Earlier versions also recorded other launch errors as unavailable, so historical observations may include configuration failures.
 
@@ -214,7 +214,27 @@ Without `finish_by`, `run` uses the immediate greenest-region ranking. Optional
 - **`--validate-sky`** — run `sky launch --dryrun` on the patched YAML
 - **`--sky-smoke`** — minimal echo job with `sky launch --down` (provision + auto teardown)
 
-If the subprocess exits 0, we try **post-run actual CO₂** via **`JobCarbonEstimator.compute_actual_run`**: pull **historical** MOER for the job window from WattTime, time-weight it, compare to the pre-run estimate. The module-level **`compute_actual_co2`** remains a thin wrapper for tests and scripts. Start/end times are **wall clock around the local SkyPilot process** — MVP scope.
+Unmanaged execution uses a dedicated cluster name and a structured SkyPilot
+queue record scoped to that cluster and job ID. Ordered placement also needs
+structured cluster status to identify the actual region. The CLI checks these
+capabilities locally before provisioning, including optional Spot probes.
+SkyPilot 0.14.2 provides these JSON interfaces. An older interface that lacks
+them can still launch managed jobs, with post-run observations unavailable.
+
+Post-run duration comes from SkyPilot task start and end timestamps. Deadline
+runs sum each observed task window in its region and purchase mode, excluding
+idle gaps. Historical grid coverage and compute pricing are evaluated
+independently. A missing queue or cluster leaves the outcome uncertain, so the
+CLI retains the cleanup name and avoids a second launch. The SkyPilot 0.14.2
+queue has no dedicated Spot preemption outcome. The monitor starts a final poll
+at or after cutoff if the task still appears active or uncertain. Task bounds
+are checked against launch and SkyPilot submission times. A cancellation during
+setup can retain its end time with duration unavailable. Managed launches wait
+for SkyPilot to finish, then query the managed job by its unique run name.
+An unrecovered job uses its reported region and task timestamps. Recovered jobs
+retain their terminal status with totals unavailable when per-attempt execution
+history is missing. Observation and cleanup commands time out after 30 seconds,
+leaving uncertainty and cleanup information visible.
 
 Implementation: `commands/run.py`.
 

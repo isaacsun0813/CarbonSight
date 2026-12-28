@@ -16,18 +16,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from carbonsight_core.estimator.carbon_model import (
-    LB_TO_KG,
     MONTE_CARLO_SAMPLES,
     JobCarbonEstimator,
     compute_actual_co2,
     estimate_job_carbon_in_region,
 )
 from carbonsight_core.estimator.power_model import expected_it_power_w, sample_power_params
-from carbonsight_core.estimator.pricing import estimate_cost_usd
+from carbonsight_core.estimator.pricing import SPOT_PRICE_FRACTION, estimate_cost_usd
 from carbonsight_core.mapping.registry import CloudRegionEntry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
-from carbonsight_core.watttime import WattTimeError
+from carbonsight_core.watttime import LB_TO_KG, WattTimeError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -497,3 +496,37 @@ def test_immediate_forecast_caps_72_hour_request_and_requires_full_coverage(miss
         assert estimator.forecast_window_carbon(job, snapshot, start, end) == pytest.approx(
             expected_it_power_w(job) / 1e6 * 72 * 100 * LB_TO_KG,
         )
+
+
+def test_strict_post_run_keeps_spot_cost_when_historical_carbon_is_missing():
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    wt = MagicMock()
+    wt.get_historical.side_effect = WattTimeError("historical data unavailable")
+    estimator = JobCarbonEstimator(wt)
+    job = _make_job("T4")
+    actual = estimator.compute_actual_run(
+        job, "aws", "us-east-1", [("GRID", 1)], start, start + timedelta(hours=1), 0,
+        require_coverage=True, use_spot=True,
+    )
+    assert actual.actual_duration_hours == 1
+    assert actual.actual_cost_usd == pytest.approx(0.53 * SPOT_PRICE_FRACTION)
+    assert actual.actual_co2_kg is None
+
+
+def test_observed_carbon_survives_missing_price(monkeypatch):
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(minutes=5)
+    wt = MagicMock()
+    wt.get_historical.return_value = [{"point_time": start.isoformat(), "value": 100}]
+
+    def unavailable(*args, **kwargs):
+        raise ValueError("price unavailable")
+
+    monkeypatch.setattr("carbonsight_core.estimator.carbon_model.estimate_cost_usd", unavailable)
+    job = _make_job("T4")
+    totals = JobCarbonEstimator(wt).observed_totals(
+        job, {"us-east-1": [("GRID", 1)]}, [("us-east-1", "on_demand", start, end)],
+    )
+    assert totals.duration_hours == pytest.approx(1 / 12)
+    assert totals.co2_kg == pytest.approx(expected_it_power_w(job) * (1 / 12) / 1e6 * 100 * LB_TO_KG)
+    assert totals.cost_usd is None
