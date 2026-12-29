@@ -40,6 +40,8 @@ class PlanConstraints:
     lambda_co2_usd_per_kg: float = 0.0
     cold_start_hours: float = 0.5
     allow_spot: bool = True
+    spot_within_cost: bool = True
+    """False when no Spot region passes the cost rule, which leaves on-demand."""
 
     @classmethod
     def from_finish_by(
@@ -133,8 +135,9 @@ class SchedulerDecision:
 
     chosen: SchedulerCandidate | None
     safety_net: bool
-    utility: float
     reason: str
+    wait_until: datetime | None = None
+    """When nothing is chosen: ask again no later than this."""
 
 
 @dataclass(frozen=True, slots=True)

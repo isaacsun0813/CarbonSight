@@ -31,6 +31,7 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
 from carbonsight_core.cloud.aws.quota import QuotaChecker
+from carbonsight_core.cloud.aws.s3_data import LastSave, S3DataReader
 from carbonsight_core.cloud.aws.spot_advisor import SpotAdvisorError, fetch_advisor_bands
 from carbonsight_core.cloud.aws.spot_placement import get_spot_placement_scores
 from carbonsight_core.config import Config
@@ -43,6 +44,7 @@ from carbonsight_core.estimator.carbon_model import (
     observed_duration_hours,
 )
 from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.heuristics.reclaim import UNSAVED_WORK_HOURS
 from carbonsight_core.hosted import NoForecasts
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import EstimateResult, JobSpec
@@ -84,9 +86,9 @@ from carbonsight_cli.commands.job_setup import (
     load_registry,
     parse_duration_hours,
     parse_finish_by,
+    premium_is_explicit,
     rank_or_exit,
     resolve_carbon_budget_kg,
-    resolve_carbon_price,
     resolve_finish_by,
     resolve_job_data,
     resolve_preferences,
@@ -115,6 +117,9 @@ def _echo_dynamic_plan(
             f"  Initial launch: {dyn.initial_launch.region} "
             f"({dyn.initial_launch.mode.value})"
         )
+    fallback = next((e for e in dyn.events if e.event_type is DynamicEventType.SAFETY_NET), None)
+    if fallback:
+        typer.echo(f"  Why on-demand: {fallback.notes}")
     for ev in dyn.events[:12]:
         typer.echo(
             f"  {ev.time_utc:%Y-%m-%d %H:%M}Z {ev.event_type.value} "
@@ -595,6 +600,30 @@ def _make_prober(config: Config, gpu_type: str, instance_type: str) -> Prober | 
     return lambda probe_region: spot_probe.probe(probe_region, instance_type)
 
 
+def _saved_hours(
+    last_save: Callable[[], LastSave | None], *, before_hours: float, work_start: datetime, lost_at: datetime,
+) -> float | None:
+    """Progress held by the checkpoint folder after a reclaim; None when it cannot be read."""
+    save = last_save()
+    if save is None:
+        typer.echo(
+            f"Could not read the checkpoint folder; assuming {UNSAVED_WORK_HOURS * 60:g} minutes "
+            "of work is lost."
+        )
+        return None
+    worked = max((lost_at - work_start).total_seconds() / 3600.0, 0.0)
+    since_start = 0.0 if save.time_utc is None else (save.time_utc - work_start).total_seconds() / 3600.0
+    # Clamping also absorbs a small difference between S3's clock and this one.
+    saved = min(max(since_start, 0.0), worked)
+    if saved > 0:
+        typer.echo(
+            f"Last save {(worked - saved) * 60:.0f} min before the machine was lost; that work will be redone."
+        )
+    else:
+        typer.echo("No save since this machine started working; all of that work will be redone.")
+    return before_hours + saved
+
+
 def _run_dynamic_loop(
     dyn: DynamicJob,
     state: JobRuntimeState,
@@ -604,9 +633,9 @@ def _run_dynamic_loop(
     sleep: Sleep,
     poll_seconds: float,
     idle_tick_hours: float,
-    max_launch_failures: int = 5,
     max_unknown_polls: int = 10,
     spot_regions: Sequence[str] | None = None,
+    last_save: Callable[[], LastSave | None] | None = None,
 ) -> DynamicLoopOutcome:
     """
     Time-constrained loop that routes each iteration to the matching ``DynamicJob`` method.
@@ -620,8 +649,9 @@ def _run_dynamic_loop(
     seg_start: datetime | None = None
     submitted_at = state.now_utc
     segment_open = False
-    launch_failures = 0
     unknown_polls = 0
+    # Progress when the current cluster was launched, and when its work started.
+    before_hours, work_start = state.progress_hours, state.now_utc
     failed_spot_regions: set[str] = set()
 
     def close_segment(observation: SkyJobObservation) -> None:
@@ -681,8 +711,13 @@ def _run_dynamic_loop(
                     seg_start = None
                     runner.teardown(handle)
                     handle = None
+                    saved = None
+                    if last_save is not None and dyn.checkpointed:
+                        saved = _saved_hours(
+                            last_save, before_hours=before_hours, work_start=work_start, lost_at=now,
+                        )
                     state = dyn.advance_work(
-                        replace(state, now_utc=now), 0.0, preempted=True,
+                        replace(state, now_utc=now), 0.0, preempted=True, saved_hours=saved,
                     )
                 elif status is SkyStatus.SUCCEEDED:
                     finish = observation.end
@@ -720,8 +755,13 @@ def _run_dynamic_loop(
             chosen = decision.chosen
 
             if chosen is None:
-                state = dyn.wait_tick(state, decision, idle_tick_hours)
-                wait(idle_tick_hours * 3600.0)
+                tick_hours = idle_tick_hours
+                if failed_spot_regions:
+                    # Refusals do not last, so ask for those regions again soon.
+                    failed_spot_regions.clear()
+                    tick_hours = poll_seconds / 3600.0
+                state = dyn.wait_tick(state, decision, tick_hours)
+                wait((state.now_utc - now).total_seconds())
                 continue
 
             now = clock()
@@ -749,7 +789,6 @@ def _run_dynamic_loop(
                 break
             provisioned_at = clock()
             if handle is None:
-                launch_failures += 1
                 if chosen.mode == JobMode.SPOT:
                     failed_spot_regions.add(chosen.region)
                     dyn.trackers[chosen.region].record_probe(
@@ -767,14 +806,9 @@ def _run_dynamic_loop(
                         notes=f"launch failed: {chosen.region} {chosen.mode.value}",
                     )
                 )
-                if launch_failures >= max_launch_failures:
-                    out.status = "failed"
-                    out.failed = f"launch failed {launch_failures} times in a row"
-                    break
                 wait(poll_seconds)
                 continue
 
-            launch_failures = 0
             failed_spot_regions.clear()
             segment_open = True
             if decision.safety_net:
@@ -785,6 +819,7 @@ def _run_dynamic_loop(
             # when work starts, and ticks before it count for nothing.
             copy_hours = move_hours(dyn.region_map[chosen.region])
             state = replace(state, now_utc=provisioned_at + timedelta(hours=copy_hours))
+            before_hours, work_start = state.progress_hours, state.now_utc
             wait(poll_seconds)
     except KeyboardInterrupt:
         out.interrupted = True
@@ -827,6 +862,9 @@ def _execute_dynamic_run(
     on_observation: Callable[[str, SpotObservation], None] | None = None,
     advisor_bands: Mapping[str, int] | None = None,
     prices: PriceTable | None = None,
+    normal: RegionPlanInput | None = None,
+    checkpointed: bool = False,
+    last_save: Callable[[], LastSave | None] | None = None,
 ) -> DynamicLoopOutcome:
     t0 = clock()
     constraints = replace(constraints, now_utc=t0)
@@ -840,6 +878,8 @@ def _execute_dynamic_run(
         on_observation=on_observation,
         advisor_bands=advisor_bands,
         prices=prices,
+        normal=normal,
+        checkpointed=checkpointed,
     )
     state = dyn.make_initial_state()
 
@@ -857,6 +897,7 @@ def _execute_dynamic_run(
         poll_seconds=poll_seconds,
         idle_tick_hours=idle_tick_hours,
         spot_regions=spot_regions,
+        last_save=last_save,
     )
     result = None
     if not outcome.interrupted and (outcome.status != "completed" or dyn.completed):
@@ -987,8 +1028,8 @@ def _build_dynamic_plan_inputs(
     now_utc: datetime,
     effective_finish_by: datetime,
     effective_carbon_budget: float | None,
-    effective_carbon_price: float,
     max_cost_premium: float,
+    normal_region: str | None = None,
 ) -> tuple[PlanConstraints, list[RegionPlanInput]]:
     """Constraints (deadline = finish-by) and per-region WattTime forecasts for dynamic planning."""
     if effective_finish_by <= now_utc:
@@ -996,12 +1037,13 @@ def _build_dynamic_plan_inputs(
         raise typer.Exit(1)
 
     allowed = frozenset(e.cloud_region for e in estimates)
+    if normal_region:
+        allowed |= {normal_region}
     constraints = PlanConstraints.from_finish_by(
         effective_finish_by,
         now_utc,
         carbon_budget_kg=effective_carbon_budget,
         max_cost_premium=max_cost_premium,
-        lambda_co2_usd_per_kg=effective_carbon_price,
     )
     try:
         region_inputs = build_region_plan_inputs(
@@ -1027,6 +1069,8 @@ def _pick_region_with_dynamic_plan(
     lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
     advisor_bands: Mapping[str, int] | None = None,
     prices: PriceTable | None = None,
+    normal: RegionPlanInput | None = None,
+    checkpointed: bool = False,
 ) -> tuple[str, bool, EstimateResult, DynamicPlanResult]:
     # Same read-only history as the real loop; the simulation never persists anything.
     _echo_lifetime_prior(observations, lifetime_bucket_hours, advisor_bands)
@@ -1038,6 +1082,8 @@ def _pick_region_with_dynamic_plan(
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,
         prices=prices,
+        normal=normal,
+        checkpointed=checkpointed,
     )
     modeled = aws_job_estimate_unavailable(job) is None
     _echo_dynamic_plan(dyn, show_totals=modeled)
@@ -1067,6 +1113,15 @@ def _pick_region_with_dynamic_plan(
         )
     )
     return region, use_spot, best, dyn
+
+
+def _echo_normal_region(region: str, reason: str, *, compared: bool, use_spot: bool) -> None:
+    line = f"Normal region: {region} ({reason})."
+    if use_spot and compared:
+        line += " Spot in dirtier regions is skipped."
+    elif use_spot:
+        line += " It has no forecast, so it cannot be compared; the greenest Spot region goes first."
+    typer.echo(line)
 
 
 def _pick_static_region(
@@ -1155,7 +1210,6 @@ class LaunchOptions:
     static_pricing: bool = False
     finish_by: datetime | None = None
     carbon_budget_kg: float | None = None
-    carbon_price: float | None = None
     validate_sky: bool = False
     sky_smoke: bool = False
     poll_seconds: float = 60.0
@@ -1189,7 +1243,6 @@ class _LaunchContext:
     explicit_region: str | None
     effective_finish_by: datetime | None
     effective_carbon_budget: float | None
-    effective_carbon_price: float
     max_delay_hours: float
     run_id: str
     estimates: list[EstimateResult] = field(default_factory=list)
@@ -1206,6 +1259,9 @@ class _LaunchContext:
     spot_instance_type: str = ""
     prices: PriceTable | None = None
     ordinary_spot_regions: list[str] = field(default_factory=list)
+    normal_input: RegionPlanInput | None = None
+    explicit_premium: bool = False
+    spot_within_cost: bool = True
     checkpoint: Checkpoint | None = None
 
     def _patched_yaml_for_launch(self, region: str, spot: bool) -> str:
@@ -1345,6 +1401,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     config = load_config(
         live_pricing=options.live_pricing, static_pricing=options.static_pricing
     )
+    explicit_premium = premium_is_explicit(config, options.max_cost_premium)
     max_cost_premium, use_spot = resolve_preferences(
         config, options.max_cost_premium, options.use_spot, default_spot=True,
     )
@@ -1392,9 +1449,6 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     effective_carbon_budget = resolve_carbon_budget_kg(
         options.carbon_budget_kg, yaml_path, carbonsight_block=carbonsight_block,
     )
-    effective_carbon_price = resolve_carbon_price(
-        options.carbon_price, yaml_path, carbonsight_block=carbonsight_block,
-    )
 
     gpu_spec = aws_instance_for_job(job)
 
@@ -1402,6 +1456,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         yaml_path=yaml_path,
         task=task,
         options=options,
+        explicit_premium=explicit_premium,
         db_path=_resolve_db_path(options.db_path),
         job=job,
         config=config,
@@ -1411,7 +1466,6 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         explicit_region=explicit_region,
         effective_finish_by=effective_finish_by,
         effective_carbon_budget=effective_carbon_budget,
-        effective_carbon_price=effective_carbon_price,
         max_delay_hours=max_delay_hours,
         run_id=run_id,
         use_spot=options.use_spot,
@@ -1426,10 +1480,22 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 def _collect_launch_estimates(ctx: _LaunchContext) -> None:
     request = RankingRequest(
         max_cost_premium=ctx.options.max_cost_premium,
+        explicit_premium=ctx.explicit_premium,
         region_pin=ctx.explicit_region,
         carbon_budget_kg=ctx.effective_carbon_budget,
     )
-    ranking = rank_or_exit(ctx.ranking, ctx.job, request, use_spot=ctx.options.use_spot)
+    deadline = ctx.effective_finish_by is not None
+    ranking = rank_or_exit(
+        ctx.ranking, ctx.job, request, use_spot=ctx.options.use_spot, suggest_no_spot=not deadline,
+    )
+    # With a deadline, no Spot worth taking means on-demand, not a failed run.
+    if (
+        deadline and ctx.options.use_spot and not ranking.regions
+        and any(skipped.rule == "cost_ceiling" for skipped in ranking.excluded)
+    ):
+        typer.echo("No Spot region costs less than full price; running on-demand.", err=True)
+        ctx.spot_within_cost = False
+        ranking = rank_or_exit(ctx.ranking, ctx.job, request, use_spot=False)
     if not ranking.regions and ctx.explicit_region is not None:
         typer.echo(f"No eligible estimate for the pinned AWS region {ctx.explicit_region}.", err=True)
         raise typer.Exit(1)
@@ -1460,6 +1526,8 @@ def _select_region(ctx: _LaunchContext) -> None:
             typer.echo("Error: a deadline plan needs a forecast; remove the deadline to launch now.", err=True)
             raise typer.Exit(1)
         _echo_finish_by_source(ctx.effective_finish_by, options.finish_by)
+        normal = ctx.ranking.normal_region(ctx.job, ctx.explicit_region)
+        normal_code = normal[0] if normal else None
         plan_constraints, region_inputs = _build_dynamic_plan_inputs(
             ctx.registry,
             ctx.watt_time,
@@ -1468,10 +1536,29 @@ def _select_region(ctx: _LaunchContext) -> None:
             now_utc=options.clock() if options.clock else datetime.now(UTC),
             effective_finish_by=ctx.effective_finish_by,
             effective_carbon_budget=ctx.effective_carbon_budget,
-            effective_carbon_price=ctx.effective_carbon_price,
             max_cost_premium=options.max_cost_premium,
+            normal_region=normal_code,
         )
-        plan_constraints = replace(plan_constraints, allow_spot=options.use_spot)
+        ctx.normal_input = next((r for r in region_inputs if r.cloud_region == normal_code), None)
+        eligible = {e.cloud_region for e in ctx.estimates}
+        # The normal region is only compared with, unless the job may run there too.
+        region_inputs = [r for r in region_inputs if r.cloud_region != normal_code or normal_code in eligible]
+        if normal:
+            _echo_normal_region(*normal, compared=ctx.normal_input is not None, use_spot=options.use_spot and ctx.spot_within_cost)
+        if ctx.checkpoint is not None and options.use_spot and ctx.spot_within_cost:
+            typer.echo(
+                f"Planning for each Spot reclaim to lose {UNSAVED_WORK_HOURS * 60:g} minutes of work "
+                "(assumed). After one, your checkpoint folder shows when the last save landed."
+            )
+        plan_constraints = replace(
+            plan_constraints, allow_spot=options.use_spot, spot_within_cost=ctx.spot_within_cost,
+        )
+        # An on-demand ranking already applied the cost limit. The planner's cost also counts
+        # start-up time, so checking it again would drop regions that passed. Prices do not change
+        # with the start time.
+        on_demand_ranked = not (options.use_spot and ctx.spot_within_cost)
+        if on_demand_ranked and all(e.expected_cost_usd is not None for e in ctx.estimates):
+            plan_constraints = replace(plan_constraints, max_cost_premium=math.inf)
         ctx.plan_constraints = plan_constraints
         ctx.region_inputs = region_inputs
         candidate_regions = [r.cloud_region for r in region_inputs]
@@ -1480,7 +1567,10 @@ def _select_region(ctx: _LaunchContext) -> None:
         )
         ctx.advisor_bands = _load_advisor_bands(ctx.spot_instance_type, candidate_regions)
         prober: Prober | None = None
-        if options.executing and not unavailable and options.use_spot and options.probe_before_plan:
+        if (
+            options.executing and not unavailable and options.use_spot and ctx.spot_within_cost
+            and options.probe_before_plan
+        ):
             prober = _make_prober(ctx.config, ctx.job.gpu_type, ctx.spot_instance_type)
         if prober is not None:
             _probe_before_plan(
@@ -1503,6 +1593,8 @@ def _select_region(ctx: _LaunchContext) -> None:
             lifetime_bucket_hours=DEFAULT_BUCKET_HOURS,
             advisor_bands=ctx.advisor_bands,
             prices=ctx.prices,
+            normal=ctx.normal_input,
+            checkpointed=ctx.checkpoint is not None,
         )
         ctx.region = region
         ctx.use_spot = use_spot
@@ -1567,6 +1659,12 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
         run_id=ctx.run_id,
         yes=options.yes,
     )
+    last_save = None
+    if ctx.checkpoint is not None:
+        bucket, _, folder = ctx.checkpoint.uri.removeprefix("s3://").partition("/")
+        def last_save() -> LastSave | None:
+            return S3DataReader(ctx.config).last_save(bucket, folder)
+
     with _spot_recorder(ctx.db_path, ctx.spot_instance_type, ctx.advisor_bands, ctx.run_id) as record:
         spot_regions = (
             _ordered_spot_regions(ctx, {region.cloud_region for region in ctx.region_inputs})
@@ -1587,6 +1685,9 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
             spot_regions=spot_regions,
             advisor_bands=ctx.advisor_bands,
             prices=ctx.prices,
+            normal=ctx.normal_input,
+            checkpointed=ctx.checkpoint is not None,
+            last_save=last_save,
         )
 
 
@@ -1905,11 +2006,6 @@ def run_cmd(
         "--carbon-budget",
         help="Hard carbon budget in kg CO2 for dynamic planning. When omitted, uses YAML carbonsight.carbon_budget_kg.",
     ),
-    carbon_price: float | None = typer.Option(
-        None,
-        "--carbon-price",
-        help="Shadow price in USD per kg CO2 for dynamic utility scoring. When omitted, uses YAML carbonsight.carbon_price.",
-    ),
     validate_sky: bool = typer.Option(
         False,
         "--validate-sky",
@@ -1964,7 +2060,6 @@ def run_cmd(
             static_pricing=static_pricing,
             finish_by=parsed_finish_by,
             carbon_budget_kg=carbon_budget,
-            carbon_price=carbon_price,
             validate_sky=validate_sky,
             sky_smoke=sky_smoke,
             poll_seconds=poll_seconds,

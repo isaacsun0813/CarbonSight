@@ -171,6 +171,8 @@ class Config:
     aws_profile: str | None = None
     checkpoint_bucket: str | None = None
     max_cost_premium: float = 0.20
+    max_cost_premium_set: bool = False
+    """``max_cost_premium`` came from the config file or environment."""
     use_spot: bool | None = None
     """``None`` means each command's own default."""
 
@@ -189,6 +191,7 @@ class Config:
         settings["api_url"] = settings.get("api_url") or DEFAULT_API_URL
         return cls(
             **settings,
+            max_cost_premium_set="max_cost_premium" in settings,
             carbon_provider=env_value("CARBON_PROVIDER", "watttime"),
             use_demo_account=str_to_bool(env_value("USE_DEMO_ACCOUNT", "false")),
             log_level=env_value("LOG_LEVEL", "INFO"),

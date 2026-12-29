@@ -12,9 +12,7 @@ from carbonsight_core.planning import (
     JobMode,
     PlanConstraints,
     RegionPlanInput,
-    SchedulerCandidate,
     make_runtime_state,
-    pick_next_state,
     safety_net_triggered,
 )
 
@@ -50,50 +48,6 @@ class TestSafetyNet:
         constraints = _constraints(t0, deadline_hours=12.0)
         state = make_runtime_state(job, constraints, region="us-east-1", mode=JobMode.SPOT)
         assert not safety_net_triggered(state, constraints)
-
-
-class TestPickNextState:
-    def test_idle_picks_upgrade_when_utility_positive(self) -> None:
-        t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
-        constraints = _constraints(t0, deadline_hours=4.0)
-        state = make_runtime_state(job, constraints, region="", mode=JobMode.IDLE)
-        candidates = [
-            SchedulerCandidate(
-                region="us-west-2",
-                mode=JobMode.SPOT,
-                cost_rate_usd_per_hr=1.0,
-                carbon_rate_kg_per_hr=0.1,
-                expected_lifetime_hours=2.0,
-            ),
-        ]
-        decision = pick_next_state(state, constraints, candidates, c_od_min=4.0)
-        assert not decision.safety_net
-        assert decision.chosen is not None
-        assert decision.chosen.mode == JobMode.SPOT
-
-    def test_no_change_when_no_improvement(self) -> None:
-        t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
-        constraints = _constraints(t0, deadline_hours=12.0)
-        state = make_runtime_state(
-            job,
-            constraints,
-            region="us-east-1",
-            mode=JobMode.SPOT,
-            progress_hours=0.5,
-        )
-        candidates = [
-            SchedulerCandidate(
-                region="us-east-1",
-                mode=JobMode.SPOT,
-                cost_rate_usd_per_hr=100.0,
-                carbon_rate_kg_per_hr=50.0,
-                expected_lifetime_hours=2.0,
-            ),
-        ]
-        decision = pick_next_state(state, constraints, candidates, c_od_min=4.0)
-        assert decision.chosen is None
 
 
 def _plan_input(t0: datetime, region: str, moer: float, move: DataMove | None = None) -> RegionPlanInput:

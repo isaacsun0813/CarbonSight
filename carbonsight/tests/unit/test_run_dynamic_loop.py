@@ -20,6 +20,7 @@ from carbonsight_cli.commands.run import (
     _run_dynamic_loop,
 )
 from carbonsight_core.cloud.aws.probe import ProbeResult
+from carbonsight_core.cloud.aws.s3_data import LastSave, S3DataReader
 from carbonsight_core.data_transfer import DataMove
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
@@ -103,7 +104,7 @@ def _spot_decision() -> SchedulerDecision:
         carbon_rate_kg_per_hr=0.1,
         expected_lifetime_hours=4.0,
     )
-    return SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="test")
+    return SchedulerDecision(chosen=chosen, safety_net=False, reason="test")
 
 
 def _regions() -> list[RegionPlanInput]:
@@ -213,18 +214,8 @@ class TestDynamicLoop:
         sources = [(obs.source, obs.available) for obs in dyn.trackers[REGION].observations]
         assert sources == [("launch", False), ("launch", True)]
 
-    def test_repeated_launch_failures_give_up(self) -> None:
-        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
-        dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
-        runner = FakeRunner([False] * 5, [[SkyStatus.RUNNING]])
-        out = _loop(dyn, runner, FakeClock(T0), max_launch_failures=3)
-
-        assert out.failed is not None and "launch failed" in out.failed
-        assert runner.launched == []
-
-    @pytest.mark.parametrize("failure_limit", [1, 5])
     def test_spot_failover_uses_ranked_eligible_regions_and_tracks_actual_region(
-        self, failure_limit,
+        self,
     ) -> None:
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         region = _regions()[0]
@@ -236,19 +227,51 @@ class TestDynamicLoop:
         runner = FakeRunner([False, True], [[SkyStatus.SUCCEEDED]])
         out = _loop(
             dyn, runner, FakeClock(T0),
-            spot_regions=[alternate, REGION], max_launch_failures=failure_limit,
+            spot_regions=[alternate, REGION],
             poll_seconds=1,
         )
 
         assert runner.launch_requests[0] == (alternate, JobMode.SPOT)
-        if failure_limit == 1:
-            assert len(runner.launch_requests) == 1
-            assert out.failed
-        else:
-            assert runner.launch_requests == [(alternate, JobMode.SPOT), (REGION, JobMode.SPOT)]
-            assert out.failed is None
-            assert [segment[0] for segment in out.segments] == [REGION]
-            assert dyn.initial_launch is not None and dyn.initial_launch.region == REGION
+        assert runner.launch_requests == [(alternate, JobMode.SPOT), (REGION, JobMode.SPOT)]
+        assert out.failed is None
+        assert [segment[0] for segment in out.segments] == [REGION]
+        assert dyn.initial_launch is not None and dyn.initial_launch.region == REGION
+
+    @pytest.mark.parametrize("refusals", [3, 10_000])
+    def test_spot_is_retried_until_it_appears_or_time_runs_short(self, refusals) -> None:
+        class Runner(FakeRunner):
+            def launch(self, region, mode):
+                if mode is JobMode.SPOT and len(self.launch_requests) < refusals:
+                    self.launch_requests.append((region, mode))
+                    return None
+                return super().launch(region, mode)
+
+        dyn = DynamicJob(
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0), _constraints(12.0), _regions(), [],
+            simulate_preemption=False, checkpointed=True,
+        )
+        clock = FakeClock(T0)
+        runner = Runner([], [[SkyStatus.SUCCEEDED]])
+        runner.clock = clock
+        out = _loop(dyn, runner, clock, spot_regions=[REGION])
+
+        assert out.status == "completed" and len(out.segments) == 1
+        appeared = refusals == 3
+        assert runner.launched[0].mode is (JobMode.SPOT if appeared else JobMode.ON_DEMAND)
+        assert [h.mode for h in runner.launched] == [runner.launched[0].mode]
+        # Spot never appearing still leaves the whole job time to run.
+        assert runner.launch_times[runner.launched[0].cluster_name] + timedelta(hours=4) <= T0 + timedelta(hours=12)
+
+    def test_many_refusals_do_not_end_the_run(self) -> None:
+        dyn = DynamicJob(
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0), _constraints(10.0), _regions(), [],
+            simulate_preemption=False,
+        )
+        runner = FakeRunner([False] * 8 + [True], [[SkyStatus.SUCCEEDED]])
+        out = _loop(dyn, runner, FakeClock(T0), spot_regions=[REGION])
+
+        assert len(runner.launch_requests) == 9
+        assert out.failed is None and out.status == "completed"
 
     def test_ambiguous_launch_stops_without_marking_capacity_failure(self) -> None:
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
@@ -301,7 +324,7 @@ class TestDynamicLoop:
     def test_wait_when_nothing_to_launch(self) -> None:
         class WaitingJob(DynamicJob):
             def decide(self, state):  # type: ignore[override]
-                return SchedulerDecision(chosen=None, safety_net=False, utility=0.0, reason="wait")
+                return SchedulerDecision(chosen=None, safety_net=False, reason="wait")
 
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = WaitingJob(job, _constraints(3.0), _regions(), [], simulate_preemption=False)
@@ -1021,3 +1044,63 @@ def test_the_simulation_does_not_count_copy_time_as_progress() -> None:
     state = dyn.launch_instance(dyn.make_initial_state(), _spot_decision())
     assert (state.now_utc, state.progress_hours) == (T0 + timedelta(hours=4), 0.0)
     assert dyn.advance_work(state, tick_hours=1.0).progress_hours == 1.0
+
+
+def _saved_at(minutes: float):
+    return lambda: LastSave(T0 + timedelta(minutes=minutes))
+
+
+@pytest.mark.parametrize(("last_save", "kept_hours", "line"), [
+    (_saved_at(21), 0.35, "Last save 24 min before the machine was lost"),
+    (_saved_at(46), 0.75, "Last save 0 min"),
+    (_saved_at(-60), 0.0, "No save since this machine started"),
+    (lambda: LastSave(None), 0.0, "No save since this machine started"),
+    (lambda: None, 0.25, "Could not read the checkpoint folder"),
+    (None, 0.25, ""),
+])
+def test_a_reclaim_keeps_the_work_up_to_the_last_save(capsys, last_save, kept_hours, line) -> None:
+    dyn = DynamicJob(
+        JobSpec(gpu_type="H100", duration_hours=4.0), _constraints(24.0), _regions(), [],
+        simulate_preemption=False, checkpointed=True,
+    )
+    clock = FakeClock(T0)
+    polls = [SkyStatus.RUNNING, SkyStatus.RUNNING, SkyStatus.PREEMPTED]
+    runner = FakeRunner([True, True], [polls, [SkyStatus.FAILED]])
+    runner.clock = clock
+    _loop(dyn, runner, clock, last_save=last_save)
+
+    relaunch = [e for e in dyn.events if e.event_type == DynamicEventType.LAUNCH][1]
+    assert relaunch.progress_hours == pytest.approx(kept_hours)
+    assert line in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("pages", "expected"), [
+    ([[("run/", 0), ("run/a", 5), ("run/b", 9)]], LastSave(T0 + timedelta(minutes=9))),
+    ([[("run/", 0)]], LastSave(None)),
+    ([[("run/a", 1)], [("run/b", 7)]], LastSave(T0 + timedelta(minutes=7))),
+    (None, None),
+])
+def test_last_save_is_the_newest_file_in_the_folder(monkeypatch, pages, expected) -> None:
+    def list_objects_v2(**request):
+        assert (request["Bucket"], request["Prefix"]) == ("bucket", "run/")
+        index = int(request.get("ContinuationToken", 0))
+        return {
+            "Contents": [{"Key": k, "LastModified": T0 + timedelta(minutes=m)} for k, m in pages[index]],
+            "IsTruncated": index + 1 < len(pages),
+            "NextContinuationToken": str(index + 1),
+        }
+
+    reader = S3DataReader(http=Mock())
+    monkeypatch.setattr(reader, "bucket_region", lambda bucket: "us-east-1")
+    monkeypatch.setattr(reader, "_client", lambda *a: SimpleNamespace(list_objects_v2=list_objects_v2))
+    assert reader.last_save("bucket", "run/") == expected
+
+
+def test_a_listing_cut_short_is_unreadable(monkeypatch) -> None:
+    contents = [{"Key": f"run/{i}", "LastModified": T0} for i in range(20_000)]
+    reader = S3DataReader(http=Mock())
+    monkeypatch.setattr(reader, "bucket_region", lambda bucket: "us-east-1")
+    monkeypatch.setattr(reader, "_client", lambda *a: SimpleNamespace(list_objects_v2=lambda **k: {
+        "Contents": contents, "IsTruncated": True, "NextContinuationToken": "x",
+    }))
+    assert reader.last_save("bucket", "run/") is None

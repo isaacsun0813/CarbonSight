@@ -4,6 +4,18 @@ from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.models import EstimateResult, ExcludedRegion
 
 
+def excluded_for_cost(
+    rows: list[EstimateResult], kept: list[EstimateResult], why: str,
+) -> list[ExcludedRegion]:
+    """The rows not in ``kept``; ``why`` finishes the sentence "cost $N ..."."""
+    return [
+        ExcludedRegion(
+            region=r.cloud_region, rule="cost_ceiling", reason=f"cost ${r.expected_cost_usd:.2f} {why}",
+        )
+        for r in rows if r not in kept
+    ]
+
+
 class CostCeilingPolicy:
     def apply(
         self, rows: list[EstimateResult], request: RankingRequest
@@ -22,12 +34,4 @@ class CostCeilingPolicy:
         kept = [r for r in rows if r.expected_cost_usd <= ceiling] or [
             min(rows, key=lambda r: r.expected_co2_kg_mean)
         ]
-        excluded = [
-            ExcludedRegion(
-                region=r.cloud_region,
-                rule="cost_ceiling",
-                reason=f"cost ${r.expected_cost_usd:.2f} is above the ${ceiling:.2f} ceiling",
-            )
-            for r in rows if r not in kept
-        ]
-        return kept, excluded
+        return kept, excluded_for_cost(rows, kept, f"is above the ${ceiling:.2f} ceiling")

@@ -8,6 +8,9 @@ from datetime import datetime, timedelta
 from functools import partial
 
 from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
+from carbonsight_core.heuristics.on_demand_start import GreenestStart
+from carbonsight_core.heuristics.reclaim import RECLAIM_NOTICE_HOURS, UNSAVED_WORK_HOURS
+from carbonsight_core.heuristics.spot_region import GreenestCleanSpot
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.constraints import filter_by_priority
 from carbonsight_core.planning.static import enumerate_candidates
@@ -32,17 +35,13 @@ from carbonsight_core.planning.types import (
     SchedulerDecision,
 )
 from carbonsight_core.planning.utility import (
-    calc_utility,
     carbon_rate_kg_per_hr,
-    cheapest_ondemand_rate,
-    deadline_pressure,
     forecast_window_carbon,
     move_co2_kg,
     move_hours,
     move_usd,
     parse_forecast_utc,
     priced_regions,
-    progress_value,
     startup_hours,
 )
 
@@ -57,7 +56,11 @@ def safety_net_triggered(
     remaining_work = max(0.0, state.total_work_hours - state.progress_hours)
     remaining_time = (constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
     slack = remaining_time - remaining_work
-    return slack < 2.0 * (constraints.cold_start_hours + transfer_hours)
+    return slack < _safety_margin_hours(constraints, transfer_hours)
+
+
+def _safety_margin_hours(constraints: PlanConstraints, transfer_hours: float) -> float:
+    return 2.0 * (constraints.cold_start_hours + transfer_hours)
 
 
 def _moer_at_time(forecast_points: list[dict], at: datetime) -> float:
@@ -72,23 +75,6 @@ def _moer_at_time(forecast_points: list[dict], at: datetime) -> float:
         else:
             break
     return float(chosen["value"])
-
-
-def _scheduler_utility(
-    candidate: SchedulerCandidate,
-    v_t: float,
-    constraints: PlanConstraints,
-) -> float:
-    return calc_utility(
-        v_t,
-        candidate.cost_rate_usd_per_hr,
-        candidate.carbon_rate_kg_per_hr,
-        candidate.mode,
-        expected_lifetime_hours=candidate.expected_lifetime_hours,
-        cold_start_hours=constraints.cold_start_hours,
-        migration_usd=candidate.migration_usd,
-        lambda_co2_usd_per_kg=constraints.lambda_co2_usd_per_kg,
-    )
 
 
 def _scheduler_candidate_for_region(
@@ -126,131 +112,6 @@ def _scheduler_candidate_for_region(
     )
 
 
-def _build_scheduler_candidates(
-    job: JobSpec,
-    constraints: PlanConstraints,
-    regions: list[RegionPlanInput],
-    trackers: dict[str, VirtualInstanceTracker],
-    now_utc: datetime,
-    prices: PriceTable,
-) -> list[SchedulerCandidate]:
-    candidates: list[SchedulerCandidate] = []
-    for region in regions:
-        moer = _moer_at_time(region.forecast_points, now_utc)
-        carb_rate = carbon_rate_kg_per_hr(job, moer)
-        migration = move_usd(region)
-        spot_cost = prices.hourly_usd(job, region.cloud_region, use_spot=True)
-        od_cost = prices.hourly_usd(job, region.cloud_region, use_spot=False)
-        lifetime = trackers[region.cloud_region].predict_lifetime_hours(now_utc)
-        if constraints.allow_spot and spot_cost is not None:
-            candidates.append(
-                SchedulerCandidate(
-                    region=region.cloud_region,
-                    mode=JobMode.SPOT,
-                    cost_rate_usd_per_hr=spot_cost,
-                    carbon_rate_kg_per_hr=carb_rate,
-                    migration_usd=migration,
-                    expected_lifetime_hours=lifetime,
-                )
-            )
-        candidates.append(
-            SchedulerCandidate(
-                region=region.cloud_region,
-                mode=JobMode.ON_DEMAND,
-                cost_rate_usd_per_hr=od_cost,
-                carbon_rate_kg_per_hr=carb_rate,
-                migration_usd=migration,
-                expected_lifetime_hours=max(job.duration_hours, 1.0),
-            )
-        )
-    return candidates
-
-
-def _current_utility(
-    state: JobRuntimeState,
-    constraints: PlanConstraints,
-    candidate: SchedulerCandidate,
-    progress_val: float,
-) -> float:
-    if state.mode == JobMode.IDLE:
-        return 0.0
-    return calc_utility(
-        progress_val,
-        candidate.cost_rate_usd_per_hr,
-        candidate.carbon_rate_kg_per_hr,
-        state.mode,
-        expected_lifetime_hours=candidate.expected_lifetime_hours,
-        cold_start_hours=constraints.cold_start_hours,
-        migration_usd=0.0,
-        lambda_co2_usd_per_kg=constraints.lambda_co2_usd_per_kg,
-    )
-
-
-def pick_next_state(
-    state: JobRuntimeState,
-    constraints: PlanConstraints,
-    candidates: list[SchedulerCandidate],
-    *,
-    c_od_min: float,
-    spot_regions: Sequence[str] | None = None,
-) -> SchedulerDecision:
-    """One scheduling step: pick the best utility above the current state's."""
-    remaining_work = max(0.0, state.total_work_hours - state.progress_hours)
-    remaining_time = (constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
-    theta = deadline_pressure(remaining_work, remaining_time)
-    elapsed = (state.now_utc - constraints.now_utc).total_seconds() / 3600.0
-    # theta_bar is a progress rate (work-hours per clock-hour, at most 1.0). At
-    # elapsed == 0 there is no observed rate yet, so use that maximum instead of
-    # total_work_hours, which is a duration and deflates v_t at the first decision.
-    theta_bar = state.progress_hours / max(elapsed, 1e-9) if elapsed > 0 else 1.0
-    v_t = progress_value(theta, theta_bar, c_od_min)
-
-    current_candidate = SchedulerCandidate(
-        region=state.region,
-        mode=state.mode,
-        cost_rate_usd_per_hr=0.0,
-        carbon_rate_kg_per_hr=0.0,
-    )
-    if state.mode != JobMode.IDLE:
-        for c in candidates:
-            if c.region == state.region and c.mode == state.mode:
-                current_candidate = c
-                break
-    u_current = _current_utility(state, constraints, current_candidate, v_t)
-
-    best_cand: SchedulerCandidate | None = None
-    best_u = u_current
-    eligible_spot: dict[str, tuple[SchedulerCandidate, float]] = {}
-    for c in candidates:
-        if c.mode is JobMode.SPOT and spot_regions is not None and c.region not in spot_regions:
-            continue
-        u = _scheduler_utility(c, v_t, constraints)
-        if c.mode is JobMode.SPOT and u > u_current:
-            eligible_spot[c.region] = (c, u)
-        improves_utility = u > best_u
-        if improves_utility:
-            best_u = u
-            best_cand = c
-
-    has_better_candidate = best_cand is not None
-    if has_better_candidate:
-        if best_cand.mode is JobMode.SPOT and spot_regions is not None:
-            best_cand, best_u = next(eligible_spot[r] for r in spot_regions if r in eligible_spot)
-        return SchedulerDecision(
-            chosen=best_cand,
-            safety_net=False,
-            utility=best_u,
-            reason="higher utility than current state",
-        )
-
-    return SchedulerDecision(
-        chosen=None,
-        safety_net=False,
-        utility=u_current,
-        reason="no candidate improves utility",
-    )
-
-
 def _run_ondemand_to_completion(
     state: JobRuntimeState,
     constraints: PlanConstraints,
@@ -262,6 +123,7 @@ def _run_ondemand_to_completion(
     startup: float,
     move_carbon_kg: float,
     event_type: DynamicEventType = DynamicEventType.SAFETY_NET,
+    notes: str = "launch on-demand",
 ) -> JobRuntimeState:
     remaining = max(0.0, state.total_work_hours - state.progress_hours)
     now = state.now_utc
@@ -289,7 +151,7 @@ def _run_ondemand_to_completion(
                 progress_hours=progress,
                 cost_usd_delta=cost_delta,
                 carbon_kg_delta=carbon_delta,
-                notes="launch on-demand",
+                notes=notes,
             )
         )
 
@@ -361,6 +223,8 @@ class DynamicJob:
         lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
         advisor_bands: Mapping[str, int] | None = None,
         prices: PriceTable | None = None,
+        normal: RegionPlanInput | None = None,
+        checkpointed: bool = False,
     ) -> None:
         job.require_duration_estimate()
         self.prices = prices or packaged_prices()
@@ -393,7 +257,10 @@ class DynamicJob:
         if on_observation is not None:
             for region, tracker in self.trackers.items():
                 tracker.on_observation = partial(on_observation, region)
-        self.c_od_min = cheapest_ondemand_rate(regions, job, self.prices)
+        # Only compared with: it is launched only if it is also in ``regions``.
+        self.normal = normal
+        self.checkpointed = checkpointed
+        self._planned_start: PlanCandidate | None = None
         self.checkpoint = ""
         self.initial_launch: SchedulerCandidate | None = None
         self.spot_run_start: datetime | None = None
@@ -416,29 +283,113 @@ class DynamicJob:
     def decide(
         self, state: JobRuntimeState, *, spot_regions: Sequence[str] | None = None,
     ) -> SchedulerDecision:
-        """One scheduling decision over all (region, mode) candidates."""
+        """One scheduling decision for an idle job.
+
+        ``spot_regions``: the Spot regions still worth trying, in preference order; None means all.
+        """
         self._refresh_priors()
-        shortest_move = min(map(move_hours, self.regions), default=0.0)
-        if safety_net_triggered(state, self.constraints, transfer_hours=shortest_move):
+        if safety_net_triggered(state, self.constraints, transfer_hours=self._shortest_move()):
             return self._safety_net_decision(state)
-        candidates = _build_scheduler_candidates(
-            self.job,
-            self.constraints,
-            self._regions_in_time(state),
-            self.trackers,
-            state.now_utc,
-            self.prices,
+        if not self.constraints.allow_spot:
+            return self._planned_on_demand(state)
+        if not self._spot_regions_in_time(state):
+            reason = "no time left to recover if Spot is reclaimed"
+            if not self.constraints.spot_within_cost:
+                reason = "no Spot region costs less than full price"
+            elif not self.checkpointed:
+                reason += "; --checkpoint keeps progress"
+            return self._greenest_on_demand(state, reason)
+        region = self._spot_choice(state, spot_regions)
+        if region is not None:
+            return self._decision_for(
+                state, region, JobMode.SPOT, "greenest Spot region no dirtier than the normal one",
+            )
+        return SchedulerDecision(None, False, "waiting for Spot", wait_until=self._latest_start(state))
+
+    def _shortest_move(self) -> float:
+        return min(map(move_hours, self.regions), default=0.0)
+
+    def _latest_start(self, state: JobRuntimeState) -> datetime:
+        """The last moment to launch before the safety net fires."""
+        remaining = state.total_work_hours - state.progress_hours
+        margin = _safety_margin_hours(self.constraints, self._shortest_move())
+        return self.constraints.deadline_utc - timedelta(hours=remaining + margin)
+
+    def _spot_regions_in_time(self, state: JobRuntimeState) -> list[RegionPlanInput]:
+        """Regions with a Spot price where a reclaim would still leave time to finish.
+
+        The worst reclaim is just before the end: it is noticed, the job starts up and copies its
+        data again, and redoes the unsaved work, which without checkpoints is all of it.
+        """
+        if not self.constraints.spot_within_cost:
+            return []
+        remaining = state.total_work_hours - state.progress_hours
+        time_left = (self.constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
+        redo = UNSAVED_WORK_HOURS if self.checkpointed else state.total_work_hours
+        return [
+            r for r in self._regions_in_time(state)
+            if self.prices.hourly_usd(self.job, r.cloud_region, use_spot=True) is not None
+            and 2.0 * startup_hours(self.constraints, r) + remaining + redo + RECLAIM_NOTICE_HOURS <= time_left
+        ]
+
+    def _spot_choice(
+        self, state: JobRuntimeState, spot_regions: Sequence[str] | None,
+    ) -> str | None:
+        eligible = {r.cloud_region: r for r in self._spot_regions_in_time(state)}
+        order = eligible if spot_regions is None else [r for r in spot_regions if r in eligible]
+        options = [(code, self._co2_if_started(state, eligible[code])) for code in order]
+        normal_co2 = None if self.normal is None else self._co2_if_started(state, self.normal)
+        return GreenestCleanSpot().choose(options, normal_co2)
+
+    def _co2_if_started(self, state: JobRuntimeState, region: RegionPlanInput) -> float | None:
+        """Forecast CO2 of the remaining work started now in ``region``, data move included."""
+        move_kg = move_co2_kg(region)
+        if move_kg is None:
+            return None
+        remaining = state.total_work_hours - state.progress_hours
+        end = state.now_utc + timedelta(hours=startup_hours(self.constraints, region) + remaining)
+        try:
+            carbon, _, _ = forecast_window_carbon(self.job, region, state.now_utc, end)
+        except ValueError:
+            return None
+        return carbon + move_kg
+
+    def _decision_for(
+        self, state: JobRuntimeState, region: str, mode: JobMode, reason: str, *, safety_net: bool = False,
+    ) -> SchedulerDecision:
+        chosen = _scheduler_candidate_for_region(
+            self.job, self.constraints, self.region_map[region], self.trackers,
+            state.now_utc, region, mode, self.prices,
         )
-        if self.job.gpu_count == 0:
-            spot = [
-                candidate for candidate in candidates if candidate.mode is JobMode.SPOT
-                and (spot_regions is None or candidate.region in spot_regions)
-            ]
-            eligible = spot or [candidate for candidate in candidates if candidate.mode is JobMode.ON_DEMAND]
-            chosen = min(eligible, key=lambda candidate: (candidate.carbon_rate_kg_per_hr, candidate.region), default=None)
-            return SchedulerDecision(chosen, False, 0.0, "placement by forecast carbon for unpriced hardware")
-        return pick_next_state(
-            state, self.constraints, candidates, c_od_min=self.c_od_min, spot_regions=spot_regions,
+        return SchedulerDecision(chosen, safety_net, reason)
+
+    def _greenest_on_demand(self, state: JobRuntimeState, reason: str) -> SchedulerDecision:
+        """On-demand from now until the job is done."""
+        best = GreenestStart().choose(self._on_demand_options(state, [state.now_utc]), state.now_utc)
+        if best is None:
+            return SchedulerDecision(None, True, "no on-demand candidates")
+        return self._decision_for(state, best.cloud_region, JobMode.ON_DEMAND, reason, safety_net=True)
+
+    def _planned_on_demand(self, state: JobRuntimeState) -> SchedulerDecision:
+        """On-demand only: pick the greenest region and hour once, then wait for it."""
+        if self._planned_start is None:
+            # Stays clear of the safety net, which would otherwise fire on a late wake-up.
+            last = self._latest_start(state) - timedelta(minutes=5)
+            starts = [state.now_utc]
+            while starts[-1] + timedelta(hours=1) <= last:
+                starts.append(starts[-1] + timedelta(hours=1))
+            self._planned_start = GreenestStart().choose(
+                self._on_demand_options(state, starts), state.now_utc,
+            )
+        planned = self._planned_start
+        if planned is None:
+            return SchedulerDecision(None, False, "no on-demand candidates")
+        if planned.start_utc > state.now_utc:
+            return SchedulerDecision(
+                None, False, "waiting for the greenest start", wait_until=planned.start_utc,
+            )
+        return self._decision_for(
+            state, planned.cloud_region, JobMode.ON_DEMAND, "greenest on-demand region and start",
         )
 
     def _regions_in_time(self, state: JobRuntimeState) -> list[RegionPlanInput]:
@@ -467,15 +418,9 @@ class DynamicJob:
         return [c for c in candidates if c.finish_utc == earliest]
 
     def _safety_net_decision(self, state: JobRuntimeState) -> SchedulerDecision:
-        options = self._on_demand_options(state, [state.now_utc])
-        if not options:
-            return SchedulerDecision(None, True, 0.0, "safety_net triggered but no on-demand candidates")
-        best = min(options, key=lambda c: (c.cost_usd, c.carbon_kg))
-        chosen = _scheduler_candidate_for_region(
-            self.job, self.constraints, self.region_map[best.cloud_region], self.trackers,
-            state.now_utc, best.cloud_region, JobMode.ON_DEMAND, self.prices,
+        return self._greenest_on_demand(
+            state, "too little spare time left to do anything but run on-demand",
         )
-        return SchedulerDecision(chosen, True, best.cost_usd, "safety_net forced on-demand fallback")
 
     def _move_carbon_kg(self, region: RegionPlanInput) -> float:
         kg = move_co2_kg(region)
@@ -484,8 +429,10 @@ class DynamicJob:
             return 0.0
         return kg
 
-    def _preempt(self, state: JobRuntimeState, notes: str) -> JobRuntimeState:
-        """Record a preemption and fall back to idle at the checkpoint region."""
+    def _preempt(
+        self, state: JobRuntimeState, notes: str, *, saved_hours: float | None = None,
+    ) -> JobRuntimeState:
+        """Record a preemption and fall back to idle, losing the unsaved work (all of it without checkpoints)."""
         self.trackers[state.region].record_probe(
             state.now_utc, available=False, source="preemption"
         )
@@ -502,7 +449,13 @@ class DynamicJob:
             )
         )
         self.spot_run_start = None
-        return replace(state, mode=JobMode.IDLE, region=self.checkpoint or state.region)
+        if not self.checkpointed:
+            kept = 0.0
+        elif saved_hours is not None:
+            kept = saved_hours
+        else:
+            kept = max(0.0, state.progress_hours - UNSAVED_WORK_HOURS)
+        return replace(state, mode=JobMode.IDLE, region=self.checkpoint or state.region, progress_hours=kept)
 
     def advance_work(
         self,
@@ -511,6 +464,7 @@ class DynamicJob:
         *,
         preempted: bool = False,
         completed: bool = False,
+        saved_hours: float | None = None,
     ) -> JobRuntimeState:
         """
         Branch A: work is in progress (spot or on-demand); run up to one tick.
@@ -518,10 +472,11 @@ class DynamicJob:
         ``preempted``: the instance was observed to be gone (real cluster); take the
         PREEMPT path. ``completed``: the job was observed to finish; clamp progress to
         the full duration after accounting for this tick, so COMPLETE fires.
+        ``saved_hours``: the progress the last checkpoint holds, if known, for a preemption.
         """
         job = self.job
         if preempted:
-            return self._preempt(state, "spot preempted (observed)")
+            return self._preempt(state, "spot preempted (observed)", saved_hours=saved_hours)
         self._refresh_priors()
         remaining = job.duration_hours - state.progress_hours
         region_input = self.region_map[state.region]
@@ -614,6 +569,7 @@ class DynamicJob:
             state, self.constraints, chosen, region_input, self._forecast_carbon, self.events,
             startup=startup_hours(self.constraints, region_input),
             move_carbon_kg=self._move_carbon_kg(region_input),
+            notes=decision.reason,
         )
 
     def wait_tick(
@@ -622,8 +578,10 @@ class DynamicJob:
         decision: SchedulerDecision,
         tick_hours: float,
     ) -> JobRuntimeState:
-        """Branch C: no candidate improves utility; wait one tick for greener or cheaper."""
+        """Branch C: nothing to launch yet; wait one tick, or less if ``wait_until`` is sooner."""
         next_time = state.now_utc + timedelta(hours=tick_hours)
+        if decision.wait_until is not None and state.now_utc < decision.wait_until:
+            next_time = min(next_time, decision.wait_until)
         self.events.append(
             DynamicPlanEvent(
                 time_utc=next_time,
@@ -763,9 +721,11 @@ def plan_dynamic_job(
     lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
     advisor_bands: Mapping[str, int] | None = None,
     prices: PriceTable | None = None,
+    normal: RegionPlanInput | None = None,
+    checkpointed: bool = False,
 ) -> DynamicPlanResult:
     """
-    Simulate greedy spot + wait + Safety Net until work completes or deadline missed.
+    Simulate Spot + wait + even pace + Safety Net until work completes or deadline missed.
 
     Returns advisory trajectory and first launch decision for CLI integration.
     Thin driver over ``DynamicJob``; a real executor loop can drive the same methods.
@@ -793,6 +753,8 @@ def plan_dynamic_job(
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,
         prices=prices,
+        normal=normal,
+        checkpointed=checkpointed,
     )
     state = dyn.make_initial_state()
 

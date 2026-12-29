@@ -26,7 +26,7 @@ class _Data(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     region: _Code
-    size_gb: float = Field(ge=0, le=1e9)
+    size_gb: float | None = Field(None, ge=0, le=1e9, description="Omit when not known.")
 
 
 class RecommendationRequest(BaseModel):
@@ -44,7 +44,8 @@ class RecommendationRequest(BaseModel):
     )
     max_cost_premium: float = Field(
         0.20, ge=0, le=10,
-        description="Max fractional cost above cheapest region (0.2 = 20%%); same as CLI --max-cost-premium.",
+        description="Max fractional cost above cheapest region (0.2 = 20%%); same as CLI --max-cost-premium. "
+        "With use_spot it limits only if sent.",
     )
     use_spot: bool = False
     num_nodes: int = Field(1, ge=1, le=1000)
@@ -53,6 +54,9 @@ class RecommendationRequest(BaseModel):
     carbon_budget_kg: float | None = Field(None, ge=0, le=1e9)
     regions: list[_Code] | None = Field(
         None, max_length=50, description="Rank only these regions, such as those you can launch in.",
+    )
+    normal_region: _Code | None = Field(
+        None, description="Where the job would run anyway. Spot must cost less than on-demand there.",
     )
     data: list[_Data] = Field(
         default_factory=list, max_length=20,
@@ -117,6 +121,8 @@ def post_recommendations(
     try:
         request = RankingRequest(
             max_cost_premium=req.max_cost_premium,
+            explicit_premium="max_cost_premium" in req.model_fields_set,
+            normal_region=req.normal_region,
             region_pin=req.region_pin,
             carbon_budget_kg=req.carbon_budget_kg,
             regions=None if req.regions is None else frozenset(req.regions),
@@ -125,6 +131,7 @@ def post_recommendations(
     except NoCarbonDataError as err:
         raise HTTPException(status_code=503, detail=str(err)) from err
     if not result.regions:
-        raise HTTPException(status_code=503, detail="No region can be ranked for this job.")
+        why = next((f" {s.region}: {s.reason}." for s in result.excluded if s.rule == "cost_ceiling"), "")
+        raise HTTPException(status_code=503, detail=f"No region can be ranked for this job.{why}")
     result = result.model_copy(update={"regions": [_coarse(row) for row in result.regions]})
     return result.model_dump(mode="json")

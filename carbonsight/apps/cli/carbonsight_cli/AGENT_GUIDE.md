@@ -21,6 +21,10 @@ carbonsight:
     size_gb: 512
 ```
 
+## Deadlines
+
+With `--finish-by`, `run` takes a clean Spot region at once and goes on-demand, for good, only when waiting longer would risk the deadline. Suggest `--checkpoint` (needs the user's own S3 bucket): without it a reclaimed Spot machine loses all progress, and tight deadlines go straight to on-demand. `--no-spot` may wait for a greener start hour. The rules are in `docs/METHODOLOGY.md`.
+
 ## Saving setup without prompts
 
 ```bash
@@ -55,5 +59,5 @@ Also accepted: `--checkpoint-bucket NAME`, `--max-cost-premium 0.35`, `--spot` o
 | `checks[].status` | `ok`, `missing`, `invalid` or `unverified` (could not be checked) |
 | `checks[].message` | What was found |
 | `checks[].fix` | What to do; empty when `ok` |
-| `preferences.max_cost_premium` | Extra cost accepted for a greener region, as a fraction |
+| `preferences.max_cost_premium` | Extra cost accepted for a greener region, as a fraction. Spot must also cost less than on-demand in the normal region |
 | `preferences.use_spot` | `true`, `false`, or `null` for each command's own default |

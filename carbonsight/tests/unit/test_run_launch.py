@@ -1,6 +1,7 @@
 """Exercise the launch workflow with fake providers and a temporary run ledger."""
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -40,6 +41,7 @@ class FakeConfig:
     live_aws_pricing: bool = False
     checkpoint_bucket: str | None = "my-ckpts"
     max_cost_premium: float = 0.20
+    max_cost_premium_set: bool = False
     use_spot: bool | None = None
 
     @property
@@ -135,6 +137,8 @@ def harness(tmp_path: Path, monkeypatch):
 
     calls["collect_estimates"] = run_mod.AwsRegionRankingService.collect_estimates
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", collect)
+    # The fake estimate's cost is not comparable with real prices.
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "_normal_on_demand_usd", lambda *a: 50.0)
     monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", fake_launch)
     monkeypatch.setattr(run_mod, "JobCarbonEstimator", FakeEstimator)
     monkeypatch.setattr(run_mod, "_require_sky_cli", lambda: None)
@@ -700,9 +704,9 @@ def test_deadline_launch_and_report_share_observed_segments(harness, monkeypatch
     first = SchedulerCandidate(spot_region, JobMode.SPOT, .2, .1, expected_lifetime_hours=4.0)
     fallback = replace(first, region=fallback_region, mode=JobMode.ON_DEMAND)
     decisions = iter((
-        SchedulerDecision(first, False, 1, "spot"),
-        SchedulerDecision(None, False, 0, "wait"),
-        SchedulerDecision(fallback, True, 1, "deadline fallback"),
+        SchedulerDecision(first, False, "spot"),
+        SchedulerDecision(None, False, "wait"),
+        SchedulerDecision(fallback, True, "deadline fallback"),
     ))
 
     def t4(region, spot=False):
@@ -941,7 +945,6 @@ def test_deadline_plan_requires_forecast_coverage_from_every_grid(harness, monke
 
 @pytest.mark.parametrize("error", [WattTimeAuthError("rejected"), WattTimeError("timed out")])
 def test_advise_refuses_without_carbon_data(harness, monkeypatch, error):
-    from carbonsight_cli.commands import advise as advise_mod
 
     yaml_path, calls = harness
 
@@ -1167,3 +1170,133 @@ def test_missing_boto3_is_said_once(harness, monkeypatch, capsys):
         monkeypatch.setattr(run_mod, checker, lambda *a: None)
     _run(yaml_path, dry_run=True, skip_preflight=False)
     assert capsys.readouterr().err.count("AWS quota and region checks skipped") == 1
+
+
+@pytest.mark.parametrize(("pin", "data_region", "normal", "reason"), [
+    ("eu-north-1", None, "eu-north-1", "pinned in your job"),
+    (None, "us-east-1", "us-east-1", "where your data is"),
+    (None, None, None, "cheapest on-demand region"),
+])
+def test_deadline_plan_names_the_normal_region_and_never_launches_an_ineligible_one(
+    harness, monkeypatch, capsys, pin, data_region, normal, reason,
+):
+    yaml_path, _ = harness
+    context = run_mod._prepare_launch_context(yaml_path, run_mod.LaunchOptions(
+        skip_preflight=True, db_path=yaml_path.parent / "runs.db",
+        finish_by=datetime(2030, 1, 1, tzinfo=UTC), use_spot=False,
+    ))
+    context.explicit_region = pin
+    if data_region:
+        monkeypatch.setattr(run_mod.JobSpec, "data_region", property(lambda job: data_region))
+    context.estimates = [_estimate().model_copy(update={"cloud_region": "us-west-2"})]
+    constraints = run_mod.PlanConstraints(deadline_utc=context.effective_finish_by, now_utc=datetime.now(UTC))
+    requested = []
+
+    def build(*args, normal_region=None, **kwargs):
+        requested.append(normal_region)
+        return constraints, [
+            SimpleNamespace(cloud_region=code) for code in dict.fromkeys(["us-west-2", normal_region])
+        ]
+
+    picked = {}
+
+    def pick(job, estimates, plan_constraints, region_inputs, **kwargs):
+        picked.update(regions=[r.cloud_region for r in region_inputs], normal=kwargs["normal"])
+        return "us-west-2", False, None, None
+
+    monkeypatch.setattr(run_mod, "_build_dynamic_plan_inputs", build)
+    monkeypatch.setattr(run_mod, "_load_spot_history", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_pick_region_with_dynamic_plan", pick)
+    run_mod._select_region(context)
+
+    [code] = requested
+    assert normal is None or code == normal
+    assert f"Normal region: {code} ({reason})." in capsys.readouterr().out
+    assert picked["normal"].cloud_region == code
+    assert picked["regions"] == ["us-west-2"]
+
+
+@pytest.mark.parametrize("deadline", [True, False])
+def test_no_spot_below_full_price(harness, monkeypatch, capsys, deadline) -> None:
+    yaml_path, calls = harness
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    registry = Registry()
+    registry._regions = {("aws", "eu-north-1"): CloudRegionEntry(
+        provider="aws", region_code="eu-north-1", display_name="EU North", wt_regions=[("SE", 1.0)],
+    )}
+    points = [{"point_time": (start + timedelta(minutes=5 * i)).isoformat(), "value": 100} for i in range(96)]
+    monkeypatch.setattr(run_mod, "load_registry", lambda path: registry)
+    monkeypatch.setattr(job_setup, "WattTimeClient", lambda config: SimpleNamespace(get_forecast=lambda *a, **k: {
+        "meta": {"generated_at": start.isoformat(), "units": "lbs_co2_per_mwh"},
+        "data_point_period_seconds": 300, "data": points,
+    }))
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *args: None)
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "_normal_on_demand_usd", lambda *a: 0.0)
+
+    if not deadline:
+        with pytest.raises(typer.Exit):
+            _run(yaml_path)
+        assert "--no-spot runs on-demand" in capsys.readouterr().err
+        assert calls["launches"] == []
+        return
+    _run(yaml_path, finish_by=start + timedelta(hours=6), sleep=lambda _: None)
+
+    [run] = _runs(yaml_path)
+    captured = capsys.readouterr()
+    assert captured.err.count("No Spot region costs less than full price") == 1
+    assert "--no-spot" not in captured.err
+    # The preview and the launch agree.
+    assert "Initial launch: eu-north-1 (on_demand)" in captured.out
+    assert run.use_spot is False
+    [(patched, _)] = calls["launches"]
+    assert yaml.safe_load(patched)["resources"]["use_spot"] is False
+
+
+@pytest.mark.parametrize(("use_spot", "spot_passes", "far_cost", "launches_far"), [
+    # Passed the on-demand ranking at 19.9% over: start-up must not push it out.
+    (False, True, 1.199, True),
+    # Over 20% in the ranking.
+    (False, True, 1.3, False),
+    # Spot was ranked, so the planner's check is the only on-demand one.
+    (True, True, 1.199, None),
+    (True, False, 1.199, True),
+])
+def test_the_on_demand_cost_limit_is_checked_once(
+    harness, monkeypatch, use_spot, spot_passes, far_cost, launches_far,
+) -> None:
+    yaml_path, _ = harness
+    context = run_mod._prepare_launch_context(yaml_path, run_mod.LaunchOptions(
+        skip_preflight=True, db_path=yaml_path.parent / "runs.db",
+        finish_by=datetime(2030, 1, 1, tzinfo=UTC), use_spot=use_spot,
+    ))
+
+    def collect(self, job, use_spot=False, **kwargs):
+        cost = {"us-east-1": 100.0 if use_spot and not spot_passes else 1.0, "eu-north-1": far_cost}
+        if use_spot and not spot_passes:
+            cost["eu-north-1"] = 100.0
+        rows = [
+            _estimate().model_copy(update={"cloud_region": region, "expected_cost_usd": usd})
+            for region, usd in cost.items()
+        ]
+        return rows
+
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", collect)
+    run_mod._collect_launch_estimates(context)
+    now = datetime.now(UTC)
+    constraints = run_mod.PlanConstraints(deadline_utc=context.effective_finish_by, now_utc=now)
+    monkeypatch.setattr(run_mod, "_build_dynamic_plan_inputs", lambda *a, **k: (
+        constraints, [SimpleNamespace(cloud_region=e.cloud_region) for e in context.estimates],
+    ))
+    monkeypatch.setattr(run_mod, "_load_spot_history", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_load_advisor_bands", lambda *a: {})
+    monkeypatch.setattr(run_mod, "_pick_region_with_dynamic_plan", lambda *a, **k: ("us-east-1", False, None, None))
+    run_mod._select_region(context)
+
+    ranked = [e.cloud_region for e in context.estimates]
+    premium = context.plan_constraints.max_cost_premium
+    if launches_far is None:
+        assert premium == 0.20
+    else:
+        assert premium == math.inf
+        assert ("eu-north-1" in ranked) is launches_far

@@ -169,7 +169,7 @@ class TestDynamicJob:
             carbon_rate_kg_per_hr=0.1,
             expected_lifetime_hours=4.0,
         )
-        decision = SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="test")
+        decision = SchedulerDecision(chosen=chosen, safety_net=False, reason="test")
         state = dyn.launch_instance(state, decision)
         assert state.mode == JobMode.SPOT
         assert dyn.initial_launch == chosen
@@ -204,7 +204,7 @@ class TestDynamicJob:
             carbon_rate_kg_per_hr=0.1,
             expected_lifetime_hours=0.5,
         )
-        decision = SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="test")
+        decision = SchedulerDecision(chosen=chosen, safety_net=False, reason="test")
         return dyn, dyn.launch_instance(dyn.make_initial_state(), decision), job
 
     def test_simulated_preemption_by_default(self) -> None:
@@ -224,13 +224,13 @@ class TestDynamicJob:
         assert all(e.event_type != DynamicEventType.PREEMPT for e in dyn.events)
 
     def test_observed_preemption_returns_to_checkpoint_region(self) -> None:
-        dyn, state, _ = self._launched(simulate_preemption=False)
+        dyn, state, _ = self._launched(simulate_preemption=False, checkpointed=True)
         state = dyn.advance_work(state, tick_hours=0.5)
         progress = state.progress_hours
         state = dyn.advance_work(state, tick_hours=0.5, preempted=True)
         assert state.mode == JobMode.IDLE
         assert state.region == "us-west-2"
-        assert state.progress_hours == progress
+        assert state.progress_hours == progress - 0.25  # the unsaved work
         assert dyn.events[-1].event_type == DynamicEventType.PREEMPT
         assert "observed" in dyn.events[-1].notes
 
@@ -265,7 +265,7 @@ class TestDynamicJob:
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = DynamicJob(job, _constraints(t0, 8.0), self._regions(t0), [])
         state = dyn.make_initial_state()
-        decision = SchedulerDecision(chosen=None, safety_net=False, utility=0.0, reason="wait")
+        decision = SchedulerDecision(chosen=None, safety_net=False, reason="wait")
         state = dyn.wait_tick(state, decision, tick_hours=0.5)
         assert state.now_utc == t0 + timedelta(hours=0.5)
         assert dyn.events[-1].event_type == DynamicEventType.IDLE
@@ -295,7 +295,7 @@ class TestDynamicJobObservations:
             carbon_rate_kg_per_hr=0.1,
             expected_lifetime_hours=lifetime,
         )
-        return SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="test")
+        return SchedulerDecision(chosen=chosen, safety_net=False, reason="test")
 
     def test_no_t0_seed(self) -> None:
         dyn = self._job()
@@ -331,7 +331,7 @@ class TestDynamicJobObservations:
             carbon_rate_kg_per_hr=0.1,
             expected_lifetime_hours=0.0,
         )
-        decision = SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="t")
+        decision = SchedulerDecision(chosen=chosen, safety_net=False, reason="t")
         dyn.launch_instance(dyn.make_initial_state(), decision)
         assert seen == []
 

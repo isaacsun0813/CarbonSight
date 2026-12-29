@@ -7,7 +7,7 @@ Sequential WattTime calls: the client token cache is not thread-safe for paralle
 """
 
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from carbonsight_core.cloud.aws.availability import InstanceAvailabilityChecker
@@ -22,8 +22,9 @@ from carbonsight_core.cloud.aws.quota import QuotaChecker
 from carbonsight_core.data_transfer import DataMove, TransferEstimator
 from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
 from carbonsight_core.heuristics.base import RankingRequest, RegionPolicy
-from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
 from carbonsight_core.heuristics.missing_data import MissingDataPolicy
+from carbonsight_core.heuristics.normal_region import NormalRegionRule
+from carbonsight_core.heuristics.spot_cost import SpotBelowOnDemandPolicy
 from carbonsight_core.mapping.registry import (
     CloudRegionEntry,
     Registry,
@@ -101,7 +102,7 @@ class AwsRegionRankingService:
         quota_checker: QuotaChecker | None = None,
         availability_checker: InstanceAvailabilityChecker | None = None,
         enabled_regions_provider: EnabledRegionsProvider | None = None,
-        policies: Sequence[RegionPolicy] = (MissingDataPolicy(), CostCeilingPolicy()),
+        policies: Sequence[RegionPolicy] = (MissingDataPolicy(), SpotBelowOnDemandPolicy()),
         prices: PriceTable | None = None,
         forecast_hours: int = MAX_FORECAST_HOURS,
     ) -> None:
@@ -131,6 +132,13 @@ class AwsRegionRankingService:
             start=start,
             on_region_skip=lambda region, reason: excluded.append(
                 ExcludedRegion(region=region, rule="preflight", reason=reason)
+            ),
+        )
+        request = replace(
+            request, use_spot=use_spot,
+            on_demand_usd=self._normal_on_demand_usd(job, request, start) if use_spot else None,
+            unpriced_moves=frozenset(
+                row.cloud_region for row in rows if not self._move_is_priced(job, row.cloud_region)
             ),
         )
         for policy in self._policies:
@@ -203,14 +211,10 @@ class AwsRegionRankingService:
         spec = aws_instance_for_job(job)
         assert spec is not None
 
-        # _candidates only yields regions that have a price.
-        offers = [
-            (entry, self._prices.hourly_usd(job, entry.region_code, use_spot=False))
-            for entry in self._candidates(job, False, region_pin)
-        ]
-        if not offers:
+        offer = self._cheapest_on_demand(job, region_pin)
+        if offer is None:
             return ImmediateBaseline(start, detail="no eligible priced on-demand region")
-        entry, hourly_usd = min(offers, key=lambda offer: (offer[1], offer[0].region_code))
+        entry, hourly_usd = offer
 
         end = start + timedelta(hours=job.duration_hours if job.has_duration_estimate else 1)
         carbon = None
@@ -231,6 +235,47 @@ class AwsRegionRankingService:
             cost_usd=hourly_usd * job.duration_hours if job.has_duration_estimate else None,
             forecast_source="WattTime" if forecast is not None else None,
         )
+
+    def _normal_on_demand_usd(
+        self, job: JobSpec, request: RankingRequest, start: datetime,
+    ) -> float | None:
+        region = request.normal_region
+        if region is None:
+            normal = self.normal_region(job, request.region_pin)
+            region = normal[0] if normal else None
+        if region is None or aws_job_estimate_unavailable(job):
+            return None
+        hourly_usd = self._prices.hourly_usd(job, region, use_spot=False)
+        if hourly_usd is None or not self._move_is_priced(job, region):
+            return None
+        move = self._transfers.for_job(job, start).to(region)
+        return hourly_usd * job.duration_hours + (move.cost_usd if move else 0.0)
+
+    def _move_is_priced(self, job: JobSpec, region: str) -> bool:
+        """Whether every source elsewhere has a known size and price; true with no data."""
+        return all(
+            source.region == region
+            or (source.size_gb is not None and self._transfers.prices.usd(source.region, region) is not None)
+            for source in job.data
+        )
+
+    def normal_region(self, job: JobSpec, region_pin: str | None = None) -> tuple[str, str] | None:
+        """Where the job would run with no carbon-aware choice, and why."""
+        def cheapest() -> str | None:
+            offer = None if aws_job_estimate_unavailable(job) else self._cheapest_on_demand(job, None)
+            return offer[0].region_code if offer else None
+
+        return NormalRegionRule().choose(region_pin, job.data_region, cheapest)
+
+    def _cheapest_on_demand(
+        self, job: JobSpec, region_pin: str | None,
+    ) -> tuple[CloudRegionEntry, float] | None:
+        # _candidates only yields regions that have a price.
+        offers = [
+            (entry, self._prices.hourly_usd(job, entry.region_code, use_spot=False))
+            for entry in self._candidates(job, False, region_pin)
+        ]
+        return min(offers, key=lambda offer: (offer[1], offer[0].region_code), default=None)
 
     def _candidates(
         self,

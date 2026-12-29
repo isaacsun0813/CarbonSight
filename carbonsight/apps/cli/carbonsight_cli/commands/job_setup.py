@@ -439,6 +439,11 @@ def resolve_preferences(
     return max_cost_premium, use_spot
 
 
+def premium_is_explicit(config: Config, flag: float | None) -> bool:
+    """Whether the user chose the cost premium, rather than leaving the built-in one."""
+    return flag is not None or config.max_cost_premium_set
+
+
 def load_prices(
     config: Config, job: JobSpec, registry: Registry, *, use_spot: bool,
 ) -> PriceTable:
@@ -459,6 +464,7 @@ def _echo_skipped(excluded: list[ExcludedRegion]) -> None:
 
 def rank_or_exit(
     service: AwsRegionRankingService, job: JobSpec, request: RankingRequest, *, use_spot: bool,
+    suggest_no_spot: bool = True,
 ) -> RegionRanking:
     """Rank regions, printing skips to stderr; exit 1 on a rejected login, no carbon data or a service error."""
     try:
@@ -476,6 +482,12 @@ def rank_or_exit(
             err=True,
         )
     _echo_skipped(ranking.excluded)
+    if not ranking.regions and suggest_no_spot:
+        for skipped in ranking.excluded:
+            if skipped.rule == "cost_ceiling":
+                typer.echo(f"  Skipping {skipped.region}: {skipped.reason}. --no-spot runs on-demand.", err=True)
+    for note in sorted({n for row in ranking.regions for n in row.notes if n.startswith("cost rule:")}):
+        typer.echo(f"Warning: {note.removeprefix('cost rule:')}.", err=True)
     return ranking
 
 
