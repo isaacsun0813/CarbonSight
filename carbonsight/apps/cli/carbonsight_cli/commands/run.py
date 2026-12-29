@@ -31,6 +31,7 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.cloud.aws.probe import CAPACITY_ERROR_CODES, ProbeResult, SpotLaunchProbe
 from carbonsight_core.cloud.aws.quota import QuotaChecker
+from carbonsight_core.cloud.aws.s3_data import LastSave, S3DataReader
 from carbonsight_core.cloud.aws.spot_advisor import SpotAdvisorError, fetch_advisor_bands
 from carbonsight_core.cloud.aws.spot_placement import get_spot_placement_scores
 from carbonsight_core.config import Config
@@ -599,6 +600,30 @@ def _make_prober(config: Config, gpu_type: str, instance_type: str) -> Prober | 
     return lambda probe_region: spot_probe.probe(probe_region, instance_type)
 
 
+def _saved_hours(
+    last_save: Callable[[], LastSave | None], *, before_hours: float, work_start: datetime, lost_at: datetime,
+) -> float | None:
+    """Progress held by the checkpoint folder after a reclaim; None when it cannot be read."""
+    save = last_save()
+    if save is None:
+        typer.echo(
+            f"Could not read the checkpoint folder; assuming {UNSAVED_WORK_HOURS * 60:g} minutes "
+            "of work is lost."
+        )
+        return None
+    worked = max((lost_at - work_start).total_seconds() / 3600.0, 0.0)
+    since_start = 0.0 if save.time_utc is None else (save.time_utc - work_start).total_seconds() / 3600.0
+    # Clamping also absorbs a small difference between S3's clock and this one.
+    saved = min(max(since_start, 0.0), worked)
+    if saved > 0:
+        typer.echo(
+            f"Last save {(worked - saved) * 60:.0f} min before the machine was lost; that work will be redone."
+        )
+    else:
+        typer.echo("No save since this machine started working; all of that work will be redone.")
+    return before_hours + saved
+
+
 def _run_dynamic_loop(
     dyn: DynamicJob,
     state: JobRuntimeState,
@@ -610,6 +635,7 @@ def _run_dynamic_loop(
     idle_tick_hours: float,
     max_unknown_polls: int = 10,
     spot_regions: Sequence[str] | None = None,
+    last_save: Callable[[], LastSave | None] | None = None,
 ) -> DynamicLoopOutcome:
     """
     Time-constrained loop that routes each iteration to the matching ``DynamicJob`` method.
@@ -624,6 +650,8 @@ def _run_dynamic_loop(
     submitted_at = state.now_utc
     segment_open = False
     unknown_polls = 0
+    # Progress when the current cluster was launched, and when its work started.
+    before_hours, work_start = state.progress_hours, state.now_utc
     failed_spot_regions: set[str] = set()
 
     def close_segment(observation: SkyJobObservation) -> None:
@@ -683,8 +711,13 @@ def _run_dynamic_loop(
                     seg_start = None
                     runner.teardown(handle)
                     handle = None
+                    saved = None
+                    if last_save is not None and dyn.checkpointed:
+                        saved = _saved_hours(
+                            last_save, before_hours=before_hours, work_start=work_start, lost_at=now,
+                        )
                     state = dyn.advance_work(
-                        replace(state, now_utc=now), 0.0, preempted=True,
+                        replace(state, now_utc=now), 0.0, preempted=True, saved_hours=saved,
                     )
                 elif status is SkyStatus.SUCCEEDED:
                     finish = observation.end
@@ -786,6 +819,7 @@ def _run_dynamic_loop(
             # when work starts, and ticks before it count for nothing.
             copy_hours = move_hours(dyn.region_map[chosen.region])
             state = replace(state, now_utc=provisioned_at + timedelta(hours=copy_hours))
+            before_hours, work_start = state.progress_hours, state.now_utc
             wait(poll_seconds)
     except KeyboardInterrupt:
         out.interrupted = True
@@ -830,6 +864,7 @@ def _execute_dynamic_run(
     prices: PriceTable | None = None,
     normal: RegionPlanInput | None = None,
     checkpointed: bool = False,
+    last_save: Callable[[], LastSave | None] | None = None,
 ) -> DynamicLoopOutcome:
     t0 = clock()
     constraints = replace(constraints, now_utc=t0)
@@ -862,6 +897,7 @@ def _execute_dynamic_run(
         poll_seconds=poll_seconds,
         idle_tick_hours=idle_tick_hours,
         spot_regions=spot_regions,
+        last_save=last_save,
     )
     result = None
     if not outcome.interrupted and (outcome.status != "completed" or dyn.completed):
@@ -1512,7 +1548,7 @@ def _select_region(ctx: _LaunchContext) -> None:
         if ctx.checkpoint is not None and options.use_spot and ctx.spot_within_cost:
             typer.echo(
                 f"Planning for each Spot reclaim to lose {UNSAVED_WORK_HOURS * 60:g} minutes of work "
-                "(assumed)."
+                "(assumed). After one, your checkpoint folder shows when the last save landed."
             )
         plan_constraints = replace(
             plan_constraints, allow_spot=options.use_spot, spot_within_cost=ctx.spot_within_cost,
@@ -1623,6 +1659,12 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
         run_id=ctx.run_id,
         yes=options.yes,
     )
+    last_save = None
+    if ctx.checkpoint is not None:
+        bucket, _, folder = ctx.checkpoint.uri.removeprefix("s3://").partition("/")
+        def last_save() -> LastSave | None:
+            return S3DataReader(ctx.config).last_save(bucket, folder)
+
     with _spot_recorder(ctx.db_path, ctx.spot_instance_type, ctx.advisor_bands, ctx.run_id) as record:
         spot_regions = (
             _ordered_spot_regions(ctx, {region.cloud_region for region in ctx.region_inputs})
@@ -1645,6 +1687,7 @@ def _execute_deadline_launch(ctx: _LaunchContext) -> ExecutionResult:
             prices=ctx.prices,
             normal=ctx.normal_input,
             checkpointed=ctx.checkpoint is not None,
+            last_save=last_save,
         )
 
 
