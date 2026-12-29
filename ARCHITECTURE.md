@@ -23,7 +23,7 @@ flowchart LR
     Registry["seed_registry.json<br/>region → grid"] --> Service
     Forecasts["Forecast source<br/>WattTime, server snapshot or sample"] --> Service
     Prices["PriceTable<br/>live or packaged"] --> Service
-    Service["AwsRegionRankingService<br/>JobCarbonEstimator per region"] --> Policies["heuristics/<br/>missing data, cost ceiling"]
+    Service["AwsRegionRankingService<br/>JobCarbonEstimator per region"] --> Policies["heuristics/<br/>missing data, cost limits"]
     Policies --> Table["Table or JSON"]
     Policies --> Launch["run: patch YAML, call sky"]
     Launch --> Ledger["SQLite run ledger<br/>history, report, dashboard"]

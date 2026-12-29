@@ -17,6 +17,7 @@ from carbonsight_cli.commands.job_setup import (
     load_job_spec,
     load_prices,
     load_registry,
+    premium_is_explicit,
     rank_or_exit,
     resolve_job_data,
     resolve_preferences,
@@ -27,7 +28,7 @@ from carbonsight_cli.commands.job_setup import (
 
 def print_ranking(
     result: RegionRanking, job: JobSpec, max_cost_premium: float, *,
-    title: str | None = None, premium_hint: str = "",
+    title: str | None = None, premium_hint: str = "", use_spot: bool = False,
 ) -> float | None:
     """Print the table and the lines under it; return the cheapest cost, or None if one is unknown."""
     costs = [row.expected_cost_usd for row in result.regions]
@@ -35,6 +36,7 @@ def print_ranking(
     premium_pct = int(max_cost_premium * 100)
     table = Table(title=title or (
         "Greenest regions (cost unknown)" if min_cost is None
+        else f"Greenest Spot regions that cost less than on-demand (cheapest ${min_cost:.2f})" if use_spot
         else f"Greenest regions within {premium_pct}% of cheapest (${min_cost:.2f})"
     ))
     # Cut short, us-west-1 and us-west-2 look the same.
@@ -71,7 +73,7 @@ def print_ranking(
     hidden = sum(skipped.rule == "cost_ceiling" for skipped in result.excluded)
     if hidden:
         typer.echo(
-            f"  {hidden} region(s) hidden — too expensive vs cheapest.{premium_hint}"
+            f"  {hidden} region(s) hidden — too expensive.{premium_hint}"
         )
     return min_cost
 
@@ -95,6 +97,7 @@ def run_advise(
 
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
     uses_hosted_rankings(config)  # exits now, before any AWS call, without a login or key
+    explicit_premium = premium_is_explicit(config, max_cost_premium)
     max_cost_premium, use_spot = resolve_preferences(
         config, max_cost_premium, use_spot, default_spot=default_spot,
     )
@@ -104,7 +107,7 @@ def run_advise(
         config, reg, prices=load_prices(config, job, reg, use_spot=use_spot),
     )
 
-    request = RankingRequest(max_cost_premium=max_cost_premium)
+    request = RankingRequest(max_cost_premium=max_cost_premium, explicit_premium=explicit_premium)
     result = rank_or_exit(ranking, job, request, use_spot=use_spot)
     if not result.regions:
         typer.echo("No regions returned (check the registry).", err=True)
@@ -115,12 +118,15 @@ def run_advise(
         return
 
     min_cost = print_ranking(
-        result, job, max_cost_premium, premium_hint=" Use --max-cost-premium to widen.",
+        result, job, max_cost_premium, use_spot=use_spot and not explicit_premium,
+        premium_hint="" if use_spot and not explicit_premium else " Use --max-cost-premium to widen.",
     )
     if explain:
         premium_pct = int(max_cost_premium * 100)
         ceiling = (
             "not applied" if min_cost is None
+            else "below the on-demand cost in the normal region"
+            + (f", and +{premium_pct}% above the cheapest" if explicit_premium else "") if use_spot
             else f"${request.cost_ceiling_usd(min_cost):.2f} (+{premium_pct}% above cheapest)"
         )
         typer.echo(

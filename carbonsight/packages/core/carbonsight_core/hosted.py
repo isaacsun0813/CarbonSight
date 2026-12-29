@@ -144,9 +144,14 @@ class HostedRankingService(AwsRegionRankingService):
         payload = job.model_dump(include=_SENT_JOB_FIELDS, exclude_none=True)
         payload |= {
             "use_spot": use_spot,
-            "max_cost_premium": request.max_cost_premium,
             "regions": eligible,
         }
+        # For Spot, the service reads a premium that was sent as one the user chose.
+        if not use_spot or request.explicit_premium:
+            payload["max_cost_premium"] = request.max_cost_premium
+        # Worked out here, where the AWS checks that decide it are.
+        if use_spot and (normal := self.normal_region(job, request.region_pin)):
+            payload["normal_region"] = normal[0]
         if request.region_pin is not None:
             payload["region_pin"] = request.region_pin
         if request.carbon_budget_kg is not None:
@@ -160,6 +165,9 @@ class HostedRankingService(AwsRegionRankingService):
                 {"region": region, "size_gb": gb * data_factor}
                 for region, gb in job.known_data_gb.items()
             ]
+        # The Spot cost rule also needs to know of data whose size could not be read.
+        if use_spot and (unsized := dict.fromkeys(s.region for s in job.data if s.size_gb is None)):
+            payload["data"] = payload.get("data", []) + [{"region": region} for region in unsized]
         try:
             response = self._api.request("POST", "/v1/recommendations", json=payload)
             try:

@@ -16,6 +16,7 @@
 - `--nvidia-smi` is removed. It measured the GPU of the machine you typed on, not the one the job runs on. Use `--gpu-util` if you know the number.
 - A missing job file or a `--gpu-util` outside 0 to 1 exits 2, like other bad arguments, instead of 1.
 - `carbonsight backtest` is removed. It scored its own choices and did not measure accuracy.
+- Spot regions are limited by the on-demand cost in your normal region (data move included), not by 20% above the cheapest. A `--max-cost-premium` you set still applies. `POST /v1/recommendations` takes `normal_region`, and with `use_spot` applies `max_cost_premium` only if sent. Deploy the server before the CLI.
 
 ### Added
 

@@ -323,3 +323,37 @@ def test_data_is_sent_as_region_and_size_and_a_short_job_matches_local(server):
 ])
 def test_the_server_refuses_bad_data(api_client, server, data):
     assert api_client.post("/v1/recommendations", json={"data": data}).status_code == 422
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_hosted_and_local_apply_the_same_spot_cost_rule(server, explicit):
+    job = JobSpec(gpu_type="T4", duration_hours=4, data=(DataSource(region="us-east-1", size_gb=10),))
+    request = RankingRequest(max_cost_premium=0.0, explicit_premium=explicit)
+    local = AwsRegionRankingService(grid_registry(GRIDS), _forecasts()).rank(job, request, use_spot=True)
+    hosted = _hosted(server).rank(job, request, use_spot=True)
+    assert [r.cloud_region for r in hosted.regions] == [r.cloud_region for r in local.regions]
+    assert [e.reason for e in hosted.excluded] == [e.reason for e in local.excluded]
+    assert server.sent[-1]["normal_region"] == "us-east-1"
+    assert ("max_cost_premium" in server.sent[-1]) is explicit
+
+
+@pytest.mark.parametrize(("pin", "kept"), [
+    # Far Spot cannot be called cheaper when the move there has no price.
+    (None, ["us-east-1"]),
+    # Nor can the pinned region's full price, so the premium rule applies instead.
+    ("eu-north-1", ["eu-north-1"]),
+])
+def test_data_of_unknown_size_is_not_a_free_move(server, pin, kept):
+    job = JobSpec(gpu_type="T4", duration_hours=4, data=(DataSource(region="us-east-1", size_gb=None),))
+    request = RankingRequest(region_pin=pin)
+    local = AwsRegionRankingService(grid_registry(GRIDS), _forecasts()).rank(job, request, use_spot=True)
+    hosted = _hosted(server).rank(job, request, use_spot=True)
+    for ranking in (local, hosted):
+        assert [r.cloud_region for r in ranking.regions] == kept
+        assert any(n.startswith("cost rule:") for r in ranking.regions for n in r.notes) is (pin is not None)
+
+
+def test_unsized_data_is_sent_once_per_region(server):
+    job = JobSpec(gpu_type="T4", data=(DataSource(region="us-east-1", size_gb=None),) * 21)
+    _hosted(server).rank(job, RankingRequest(), use_spot=True)
+    assert server.sent[-1]["data"] == [{"region": "us-east-1"}]
