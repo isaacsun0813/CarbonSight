@@ -84,6 +84,7 @@ from carbonsight_cli.commands.job_setup import (
     load_registry,
     parse_duration_hours,
     parse_finish_by,
+    premium_is_explicit,
     rank_or_exit,
     resolve_carbon_budget_kg,
     resolve_carbon_price,
@@ -1206,6 +1207,7 @@ class _LaunchContext:
     spot_instance_type: str = ""
     prices: PriceTable | None = None
     ordinary_spot_regions: list[str] = field(default_factory=list)
+    explicit_premium: bool = False
     checkpoint: Checkpoint | None = None
 
     def _patched_yaml_for_launch(self, region: str, spot: bool) -> str:
@@ -1345,6 +1347,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
     config = load_config(
         live_pricing=options.live_pricing, static_pricing=options.static_pricing
     )
+    explicit_premium = premium_is_explicit(config, options.max_cost_premium)
     max_cost_premium, use_spot = resolve_preferences(
         config, options.max_cost_premium, options.use_spot, default_spot=True,
     )
@@ -1402,6 +1405,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
         yaml_path=yaml_path,
         task=task,
         options=options,
+        explicit_premium=explicit_premium,
         db_path=_resolve_db_path(options.db_path),
         job=job,
         config=config,
@@ -1426,6 +1430,7 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
 def _collect_launch_estimates(ctx: _LaunchContext) -> None:
     request = RankingRequest(
         max_cost_premium=ctx.options.max_cost_premium,
+        explicit_premium=ctx.explicit_premium,
         region_pin=ctx.explicit_region,
         carbon_budget_kg=ctx.effective_carbon_budget,
     )

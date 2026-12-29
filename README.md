@@ -65,7 +65,7 @@ EOF_JOB
 carbonsight advise --yaml job.yaml
 ```
 
-Regions are listed greenest first, leaving out those that cost more than 20% above the cheapest (`--max-cost-premium` changes that).
+Regions are listed greenest first. On-demand leaves out those that cost more than 20% above the cheapest (`--max-cost-premium` changes that). Spot (`--spot`) instead leaves out those that cost as much as on-demand in your normal region, or more.
 
 ### Sample output
 
@@ -92,7 +92,7 @@ Sample job: T4:1 for 2 hours, on-demand.
 └──────────────────┴──────────────────┴────────────────┴────────────┴─────────────┴────────────┘
 Forecast window: 2026-12-24 09:35 to 2026-12-24 11:35 UTC
 Prices: AWS public price list, 2026-12-24
-  10 region(s) hidden — too expensive vs cheapest.
+  10 region(s) hidden — too expensive.
 SAMPLE DATA: made-up grid values. Not real emissions.
 ```
 

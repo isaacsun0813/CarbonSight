@@ -40,6 +40,7 @@ class FakeConfig:
     live_aws_pricing: bool = False
     checkpoint_bucket: str | None = "my-ckpts"
     max_cost_premium: float = 0.20
+    max_cost_premium_set: bool = False
     use_spot: bool | None = None
 
     @property
@@ -135,6 +136,8 @@ def harness(tmp_path: Path, monkeypatch):
 
     calls["collect_estimates"] = run_mod.AwsRegionRankingService.collect_estimates
     monkeypatch.setattr(run_mod.AwsRegionRankingService, "collect_estimates", collect)
+    # The fake estimate's cost is not comparable with real prices.
+    monkeypatch.setattr(run_mod.AwsRegionRankingService, "_normal_on_demand_usd", lambda *a: 50.0)
     monkeypatch.setattr(run_mod, "launch_skypilot_with_patched_yaml", fake_launch)
     monkeypatch.setattr(run_mod, "JobCarbonEstimator", FakeEstimator)
     monkeypatch.setattr(run_mod, "_require_sky_cli", lambda: None)

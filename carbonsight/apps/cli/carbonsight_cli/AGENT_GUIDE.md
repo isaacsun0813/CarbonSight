@@ -55,5 +55,5 @@ Also accepted: `--checkpoint-bucket NAME`, `--max-cost-premium 0.35`, `--spot` o
 | `checks[].status` | `ok`, `missing`, `invalid` or `unverified` (could not be checked) |
 | `checks[].message` | What was found |
 | `checks[].fix` | What to do; empty when `ok` |
-| `preferences.max_cost_premium` | Extra cost accepted for a greener region, as a fraction |
+| `preferences.max_cost_premium` | Extra cost accepted for a greener region, as a fraction. Spot must also cost less than on-demand in the normal region |
 | `preferences.use_spot` | `true`, `false`, or `null` for each command's own default |

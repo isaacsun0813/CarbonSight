@@ -51,6 +51,14 @@ A region that does not hold the job's data has to read it from where it is. Carb
 
 The estimate counts one copy, one way. It leaves out copying results back, storage at the destination, and reading checkpoints after a restart. Planners count the move on every launch, and bill the machine while it starts and copies. A job without `duration` compares one hour of compute plus the whole move.
 
+## Cost limits
+
+- **Spot** must cost less, data move included, than running on-demand in the normal region. There is no percentage premium on top, unless you set `--max-cost-premium` or a saved preference, which then applies as well. If the normal region has no on-demand price, the on-demand rule below is used instead, with a warning.
+- **On-demand** regions may cost up to 20% above the cheapest (`--max-cost-premium`).
+- **Data that cannot be priced.** If the size of data in another region is unknown, or AWS publishes no price for the move, a Spot region is not counted as cheaper than on-demand. If that applies to the normal region, the percentage rule is used instead, with a warning.
+
+The normal region is the one you pinned, else the one holding your data, else the cheapest on-demand region. It is where the job would run without CarbonSight. `plan-static` still applies only the percentage rule. If no Spot region is within the Spot limit, `run` stops and suggests `--no-spot`.
+
 ## What is excluded
 
 - Cooling, electrical losses and other facility overhead. CarbonSight assumes no PUE (facility power divided by IT power), because it has no measurements for any AWS facility.

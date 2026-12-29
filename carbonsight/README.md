@@ -52,7 +52,7 @@ The answers go to `~/.carbonsight/config.toml` (or `CARBONSIGHT_CONFIG`), which 
 
 With a WattTime login set, `advise` and `run` compute rankings on your machine; this always wins. Without one, a CarbonSight API key (`CARBONSIGHT_API_KEY`) and service URL (`CARBONSIGHT_API_URL`, `https` except for localhost) make them ask the hosted service. No public service exists yet.
 
-A hosted request sends the GPU type and count, instance type, node count, CPUs, memory, GPU utilization and power limit, duration, Spot choice, cost premium, carbon budget, and the regions that passed your own AWS checks (and a pinned one). It does not send your YAML, job name or commands.
+A hosted request sends the GPU type and count, instance type, node count, CPUs, memory, GPU utilization and power limit, duration, Spot choice, normal region (for Spot), cost premium, carbon budget, and the regions that passed your own AWS checks (and a pinned one). It does not send your YAML, job name or commands.
 
 In hosted mode `--finish-by` and `--max-delay` are not available, baseline and post-run carbon show as unavailable, and a job under one hour is estimated as one hour and scaled down. `plan-static` and `mappings` need a WattTime login.
 
@@ -104,7 +104,7 @@ A supplied limit overrides the catalog and is labeled as user-provided in result
 Power-model coverage does not imply AWS instance, pricing, or launch support for that GPU.
 Catalog sources are reviewed manually; see the [methodology](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md#power-model).
 
-1. **Advise** — ranked regions (greenest first, optional cost ceiling):
+1. **Advise** — ranked regions (greenest first, within the [cost limits](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md#cost-limits)):
 
    ```bash
    carbonsight advise --yaml path/to/train.yaml --json
@@ -255,7 +255,7 @@ The server needs its own `WATTTIME_USERNAME` and `WATTTIME_PASSWORD`. It fetches
 - `GET /v1/ready` — `200` with the number of grids that have a current forecast; `503` when none do
 - `GET /v1/regions` — regions and their mapping confidence
 - `GET /v1/openapi.json` — the request and response schema; the `/docs` pages are off
-- `POST /v1/recommendations` — GPU, size, duration and cost premium, returning the same object as `advise --json`; `503` when no region has a current forecast
+- `POST /v1/recommendations` — GPU, size, duration and cost limits, returning the same object as `advise --json`; `503` when no region has a current forecast
 
 The server takes jobs of one hour or more and returns carbon to two significant figures. It never returns WattTime's values, but a kg estimate divided by the job's energy (which follows from the GPU, size and duration) gives an approximate forecast average (MOER) for that grid, and repeated requests can narrow it further.
 
