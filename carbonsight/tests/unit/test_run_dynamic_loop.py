@@ -20,6 +20,7 @@ from carbonsight_cli.commands.run import (
     _run_dynamic_loop,
 )
 from carbonsight_core.cloud.aws.probe import ProbeResult
+from carbonsight_core.cloud.aws.s3_data import LastSave, S3DataReader
 from carbonsight_core.data_transfer import DataMove
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
@@ -1043,3 +1044,63 @@ def test_the_simulation_does_not_count_copy_time_as_progress() -> None:
     state = dyn.launch_instance(dyn.make_initial_state(), _spot_decision())
     assert (state.now_utc, state.progress_hours) == (T0 + timedelta(hours=4), 0.0)
     assert dyn.advance_work(state, tick_hours=1.0).progress_hours == 1.0
+
+
+def _saved_at(minutes: float):
+    return lambda: LastSave(T0 + timedelta(minutes=minutes))
+
+
+@pytest.mark.parametrize(("last_save", "kept_hours", "line"), [
+    (_saved_at(21), 0.35, "Last save 24 min before the machine was lost"),
+    (_saved_at(46), 0.75, "Last save 0 min"),
+    (_saved_at(-60), 0.0, "No save since this machine started"),
+    (lambda: LastSave(None), 0.0, "No save since this machine started"),
+    (lambda: None, 0.25, "Could not read the checkpoint folder"),
+    (None, 0.25, ""),
+])
+def test_a_reclaim_keeps_the_work_up_to_the_last_save(capsys, last_save, kept_hours, line) -> None:
+    dyn = DynamicJob(
+        JobSpec(gpu_type="H100", duration_hours=4.0), _constraints(24.0), _regions(), [],
+        simulate_preemption=False, checkpointed=True,
+    )
+    clock = FakeClock(T0)
+    polls = [SkyStatus.RUNNING, SkyStatus.RUNNING, SkyStatus.PREEMPTED]
+    runner = FakeRunner([True, True], [polls, [SkyStatus.FAILED]])
+    runner.clock = clock
+    _loop(dyn, runner, clock, last_save=last_save)
+
+    relaunch = [e for e in dyn.events if e.event_type == DynamicEventType.LAUNCH][1]
+    assert relaunch.progress_hours == pytest.approx(kept_hours)
+    assert line in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("pages", "expected"), [
+    ([[("run/", 0), ("run/a", 5), ("run/b", 9)]], LastSave(T0 + timedelta(minutes=9))),
+    ([[("run/", 0)]], LastSave(None)),
+    ([[("run/a", 1)], [("run/b", 7)]], LastSave(T0 + timedelta(minutes=7))),
+    (None, None),
+])
+def test_last_save_is_the_newest_file_in_the_folder(monkeypatch, pages, expected) -> None:
+    def list_objects_v2(**request):
+        assert (request["Bucket"], request["Prefix"]) == ("bucket", "run/")
+        index = int(request.get("ContinuationToken", 0))
+        return {
+            "Contents": [{"Key": k, "LastModified": T0 + timedelta(minutes=m)} for k, m in pages[index]],
+            "IsTruncated": index + 1 < len(pages),
+            "NextContinuationToken": str(index + 1),
+        }
+
+    reader = S3DataReader(http=Mock())
+    monkeypatch.setattr(reader, "bucket_region", lambda bucket: "us-east-1")
+    monkeypatch.setattr(reader, "_client", lambda *a: SimpleNamespace(list_objects_v2=list_objects_v2))
+    assert reader.last_save("bucket", "run/") == expected
+
+
+def test_a_listing_cut_short_is_unreadable(monkeypatch) -> None:
+    contents = [{"Key": f"run/{i}", "LastModified": T0} for i in range(20_000)]
+    reader = S3DataReader(http=Mock())
+    monkeypatch.setattr(reader, "bucket_region", lambda bucket: "us-east-1")
+    monkeypatch.setattr(reader, "_client", lambda *a: SimpleNamespace(list_objects_v2=lambda **k: {
+        "Contents": contents, "IsTruncated": True, "NextContinuationToken": "x",
+    }))
+    assert reader.last_save("bucket", "run/") is None

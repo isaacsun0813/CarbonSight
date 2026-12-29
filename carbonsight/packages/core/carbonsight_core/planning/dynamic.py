@@ -429,7 +429,9 @@ class DynamicJob:
             return 0.0
         return kg
 
-    def _preempt(self, state: JobRuntimeState, notes: str) -> JobRuntimeState:
+    def _preempt(
+        self, state: JobRuntimeState, notes: str, *, saved_hours: float | None = None,
+    ) -> JobRuntimeState:
         """Record a preemption and fall back to idle, losing the unsaved work (all of it without checkpoints)."""
         self.trackers[state.region].record_probe(
             state.now_utc, available=False, source="preemption"
@@ -447,7 +449,12 @@ class DynamicJob:
             )
         )
         self.spot_run_start = None
-        kept = max(0.0, state.progress_hours - UNSAVED_WORK_HOURS) if self.checkpointed else 0.0
+        if not self.checkpointed:
+            kept = 0.0
+        elif saved_hours is not None:
+            kept = saved_hours
+        else:
+            kept = max(0.0, state.progress_hours - UNSAVED_WORK_HOURS)
         return replace(state, mode=JobMode.IDLE, region=self.checkpoint or state.region, progress_hours=kept)
 
     def advance_work(
@@ -457,6 +464,7 @@ class DynamicJob:
         *,
         preempted: bool = False,
         completed: bool = False,
+        saved_hours: float | None = None,
     ) -> JobRuntimeState:
         """
         Branch A: work is in progress (spot or on-demand); run up to one tick.
@@ -464,10 +472,11 @@ class DynamicJob:
         ``preempted``: the instance was observed to be gone (real cluster); take the
         PREEMPT path. ``completed``: the job was observed to finish; clamp progress to
         the full duration after accounting for this tick, so COMPLETE fires.
+        ``saved_hours``: the progress the last checkpoint holds, if known, for a preemption.
         """
         job = self.job
         if preempted:
-            return self._preempt(state, "spot preempted (observed)")
+            return self._preempt(state, "spot preempted (observed)", saved_hours=saved_hours)
         self._refresh_priors()
         remaining = job.duration_hours - state.progress_hours
         region_input = self.region_map[state.region]
