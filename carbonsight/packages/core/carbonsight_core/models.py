@@ -3,7 +3,16 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
+
+
+class DataSource(BaseModel):
+    """Data the job reads from one region. It holds no bucket name, so none is stored or sent."""
+
+    model_config = ConfigDict(frozen=True)
+
+    region: str
+    size_gb: float | None = Field(None, ge=0, allow_inf_nan=False, description="None when not known")
 
 
 class JobSpec(BaseModel):
@@ -20,8 +29,7 @@ class JobSpec(BaseModel):
     instance_type: str | None = None
     cpu_count: int | None = None
     mem_gib: float | None = None
-    data_in_gb: float = Field(0.0, ge=0)
-    data_out_gb: float = Field(0.0, ge=0)
+    data: tuple[DataSource, ...] = ()
     start_time_utc: datetime | None = None  # None => "now"
     constraints: dict[str, Any] = Field(default_factory=dict)
     gpu_utilization: float | None = Field(
@@ -31,6 +39,15 @@ class JobSpec(BaseModel):
             "When set, GPU draw uses this value instead of sampling utilization."
         ),
     )
+
+    @property
+    def known_data_gb(self) -> dict[str, float]:
+        """GB per region, over the sources whose size is known."""
+        totals: dict[str, float] = {}
+        for source in self.data:
+            if source.size_gb is not None:
+                totals[source.region] = totals.get(source.region, 0.0) + source.size_gb
+        return totals
 
     @property
     def has_duration_estimate(self) -> bool:
@@ -69,6 +86,13 @@ class EstimateResult(BaseModel):
         None, description="P90 IT operational CO2 estimate; facility overhead excluded",
     )
     carbon_missing_reason: str | None = None
+    transfer_cost_usd: float | None = Field(
+        None, description="Moving the data here once; included in expected_cost_usd",
+    )
+    transfer_co2_kg: float | None = Field(
+        None, description="CO2 of that move; included in the expected CO2 values",
+    )
+    transfer_hours: float | None = Field(None, description="Time the move takes")
     mapping_confidence: float = Field(..., ge=0, le=1)
     notes: list[str] = Field(default_factory=list)
 

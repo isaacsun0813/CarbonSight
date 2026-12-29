@@ -32,6 +32,7 @@ flowchart LR
 - **`advise`** parses the YAML into a `JobSpec`, ranks and prints. **`train`** writes a temporary YAML for a script, then does the same as `advise` or `run`. **`demo`** ranks a fixed job over made-up forecasts.
 - **`run`** ranks, checks enabled regions, GPU quota and instance offerings, sets `resources.infra` in the YAML, removes `duration` and `carbonsight`, and calls `sky launch` or `sky jobs launch`.
 - **With `finish_by`**, `run` prints a simulation from `planning/`, then loops: launch, poll, and choose again after a preemption or a Spot capacity rejection. It fetches Spot Instance Advisor bands once to weight its lifetime estimate.
+- **Data** (`job_data.py`, `cloud/aws/s3_data.py`): the CLI reads the task's `s3://` paths into `JobSpec.data`, as region and size only. `data_transfer.py` turns that into each region's cost, time and CO₂ for ranking.
 - **`plan-static`** prints one region, start time and purchase mode. It launches nothing.
 - **Hosted rankings** (`hosted.py`) are used when there is an API key and no WattTime login. The server ranks from memory: `refresh.py` fills a `ForecastSnapshot` and a `PriceTable` on a timer, and requests call neither WattTime nor AWS.
 - **Run tracking** (`tracking.py`): a real launch saves the benchmark before ranking and the outcome after, in `~/.carbonsight/runs.db`. Previews create no row.
@@ -44,6 +45,7 @@ Paths are under `carbonsight/packages/core/carbonsight_core/`.
 | Subject | File |
 |---|---|
 | Ranking | `region_ranking.py`, `heuristics/` |
+| Moving the data | `data_transfer.py`, `job_data.py`, `cloud/aws/s3_data.py`, `cloud/aws/transfer_prices.py`, `transfer_prices.json` |
 | CO₂ estimate, post-run totals | `estimator/carbon_model.py` |
 | Power model, GPU catalog | `estimator/power_model.py`, `estimator/gpu_power_specs.json` |
 | WattTime client, server snapshot | `watttime.py`, `forecast_snapshot.py` |
@@ -70,6 +72,7 @@ The CLI commands are in `apps/cli/carbonsight_cli/commands/`, `setup`'s checks i
 
 - Power is modeled, not measured, and facility overhead is excluded.
 - Prices are public list prices; without credentials Spot is a flat 35% of on-demand.
+- Data transfer uses an assumed speed and an extrapolated energy figure, and sees only `s3://` paths written in the job file.
 
 **Scheduling**
 

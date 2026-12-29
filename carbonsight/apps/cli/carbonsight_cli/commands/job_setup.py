@@ -8,6 +8,7 @@ skip lines, callers keep their credential policy and output format.
 """
 
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,13 +22,23 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 )
 from carbonsight_core.cloud.aws.live_prices import resolve_prices
 from carbonsight_core.cloud.aws.prices import PriceTable
+from carbonsight_core.cloud.aws.s3_data import S3DataReader
+from carbonsight_core.cloud.aws.transfer_prices import packaged_transfer_prices
 from carbonsight_core.config import Config, ConfigError
 from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
+from carbonsight_core.heuristics.data_transfer import AssumedNetwork
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.hosted import HostedApi, HostedError, HostedRankingService, NoForecasts
+from carbonsight_core.job_data import s3_paths
 from carbonsight_core.mapping.registry import DEFAULT_REGISTRY_PATH, Registry
-from carbonsight_core.models import ExcludedRegion, ForecastWindow, JobSpec, RegionRanking
+from carbonsight_core.models import (
+    DataSource,
+    ExcludedRegion,
+    ForecastWindow,
+    JobSpec,
+    RegionRanking,
+)
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 
@@ -259,6 +270,90 @@ def load_job_spec(
     return job
 
 
+_SET_DATA = "set carbonsight.data (region and size_gb) in the job file"
+
+
+def resolve_job_data(
+    job: JobSpec, task: dict, config: Config, extra_paths: Sequence[str] = (),
+) -> JobSpec:
+    """``job`` with where its data is, from ``carbonsight.data`` or the task's S3 paths.
+
+    Prints what was found, and what could not be counted, to stderr.
+    """
+    override = carbonsight_block_from_task(task).get("data")
+    if override is None:
+        sources, found = _detect_data(s3_paths(task, extra_paths), config)
+    else:
+        sources, found = _declared_data(override)
+    job = job.model_copy(update={"data": tuple(sources)})
+    if found:
+        typer.echo(
+            f"Data: {', '.join(found)}. Costs, CO2 and times include moving it once, "
+            f"{AssumedNetwork().label}.",
+            err=True,
+        )
+        if not job.has_duration_estimate:
+            typer.echo("Set duration to spread the cost of moving over the whole job.", err=True)
+    return job
+
+
+def _data_text(gb: float, region: str, origin: str) -> str:
+    # Rounding to two decimals would print a tiny dataset as 0 GB.
+    size = f"{gb:.2g}" if 0 < gb < 1 else f"{round(gb, 2):,g}"
+    return f"{size} GB in {region} ({origin})"
+
+
+def _declared_data(raw: Any) -> tuple[list[DataSource], list[str]]:
+    try:
+        if set(raw) != {"region", "size_gb"}:
+            raise ValueError
+        source = DataSource(region=raw["region"], size_gb=float(raw["size_gb"]))
+    except (TypeError, ValueError):
+        typer.echo("Error: carbonsight.data needs a region and a size_gb of 0 or more.", err=True)
+        raise typer.Exit(1) from None
+    if source.region not in packaged_transfer_prices().usd_per_gb:
+        typer.echo(f"Error: carbonsight.data: unknown AWS region {source.region!r}.", err=True)
+        raise typer.Exit(1)
+    return [source], [_data_text(source.size_gb, source.region, "carbonsight.data")]
+
+
+def _detect_data(paths: list[str], config: Config) -> tuple[list[DataSource], list[str]]:
+    if not paths:
+        typer.echo(
+            "Data transfer is not included: no s3:// path found in the job file. "
+            "If your script loads data itself, set carbonsight.data.",
+            err=True,
+        )
+        return [], []
+    reader = S3DataReader(config)
+    sources: list[DataSource] = []
+    found: list[str] = []
+    for path in paths:
+        bucket, _, prefix = path.removeprefix("s3://").partition("/")
+        region = reader.bucket_region(bucket)
+        if region is None:
+            typer.echo(
+                f"Could not find the region of {path}, so moving it is not included; {_SET_DATA}.",
+                err=True,
+            )
+            continue
+        size = reader.size_gb(bucket, prefix, region)
+        sources.append(DataSource(region=region, size_gb=None if size is None else size.gb))
+        if region not in packaged_transfer_prices().usd_per_gb:
+            typer.echo(
+                f"No transfer price from {region}, so moving {path} is not included.", err=True,
+            )
+        elif size is None:
+            typer.echo(
+                f"The size of {path} in {region} is unknown, so moving it is not included; {_SET_DATA}.",
+                err=True,
+            )
+        else:
+            text = _data_text(size.gb, region, path)
+            found.append(f"at least {text}" if size.partial else text)
+    return sources, found
+
+
 def resolve_registry_file(registry_path: Path | None) -> Path:
     """``registry_path``, else the packaged registry; exit 1 if it does not exist."""
     path = registry_path or DEFAULT_REGISTRY_PATH
@@ -375,6 +470,11 @@ def rank_or_exit(
     reason = next((r.cost_missing_reason for r in ranking.regions if r.cost_missing_reason), None)
     if reason:
         typer.echo(f"Cost unknown: {reason}. The cost ceiling was not applied.", err=True)
+    if any(r.transfer_hours is not None and r.transfer_co2_kg is None for r in ranking.regions):
+        typer.echo(
+            "CO2 of moving the data is unknown (no forecast where it is), so CO2 values leave it out.",
+            err=True,
+        )
     _echo_skipped(ranking.excluded)
     return ranking
 

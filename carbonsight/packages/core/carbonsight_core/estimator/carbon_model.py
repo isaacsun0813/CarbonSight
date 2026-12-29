@@ -191,7 +191,7 @@ class JobCarbonEstimator:
             for _ in range(MONTE_CARLO_SAMPLES)
         ]
 
-    def _weighted_forecast_moer_lb_per_mwh(
+    def weighted_forecast_moer_lb_per_mwh(
         self,
         watttime_regions: list[tuple[str, float]],
         start: datetime,
@@ -250,7 +250,7 @@ class JobCarbonEstimator:
         try:
             moer_lb = (
                 moer_override if moer_override is not None
-                else self._weighted_forecast_moer_lb_per_mwh(
+                else self.weighted_forecast_moer_lb_per_mwh(
                     watttime_regions, start or datetime.now(UTC), job.duration_hours,
                 )
             )

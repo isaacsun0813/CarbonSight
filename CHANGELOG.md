@@ -19,6 +19,7 @@
 
 ### Added
 
+- Costs, CO2 and finish times include moving the job's S3 data to each region, found from the `s3://` paths in the job file or set in `carbonsight.data`. Results and `POST /v1/recommendations` rows gain `transfer_cost_usd`, `transfer_co2_kg` and `transfer_hours`. The API takes `data` (region and size only). Deploy the server before the CLI.
 - `carbonsight setup` checks what you need and saves your WattTime login and preferences. `--check --json` and `--non-interactive` are for scripts and coding agents.
 - `carbonsight --version`.
 - `carbonsight demo`: a ranking over made-up sample data, with no account and no network.

@@ -10,6 +10,17 @@
 4. Rank regions: `carbonsight advise --yaml job.yaml --json`.
 5. Preview a launch: `carbonsight run job.yaml --dry-run`.
 
+## The job's data
+
+Costs, CO2 and times include moving the data, found from the `s3://` paths in the job file. Read the lines on stderr: they say what was counted and what was not. If the data was not found or its size is unknown, ask the user where it is and how big, and add:
+
+```yaml
+carbonsight:
+  data:
+    region: us-east-1
+    size_gb: 512
+```
+
 ## Saving setup without prompts
 
 ```bash
