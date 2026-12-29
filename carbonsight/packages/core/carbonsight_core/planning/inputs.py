@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 
-from carbonsight_core.data_transfer import TransferEstimator
+from carbonsight_core.data_transfer import JobTransfer
 from carbonsight_core.estimator.carbon_model import (
     MAX_MOER_GAP_SECONDS,
     JobCarbonEstimator,
@@ -36,9 +36,7 @@ def build_region_plan_inputs(
     horizon_hours = max(1, min(horizon_hours, MAX_FORECAST_HOURS))
     allowed = frozenset(region_codes) if region_codes else None
     inputs: list[RegionPlanInput] = []
-    transfer = TransferEstimator(registry, JobCarbonEstimator(watt_time)).for_job(
-        job, constraints.now_utc,
-    )
+    transfer = JobTransfer(registry, JobCarbonEstimator(watt_time), job, constraints.now_utc)
 
     for entry in registry.iter_plannable_aws_regions(allowed):
         try:

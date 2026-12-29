@@ -50,16 +50,6 @@ class JobSpec(BaseModel):
         return totals
 
     @property
-    def data_region(self) -> str | None:
-        """The region that holds the most data, or None without data."""
-        known = self.known_data_gb
-        return max(
-            (source.region for source in self.data),
-            key=lambda region: known.get(region, 0.0),
-            default=None,
-        )
-
-    @property
     def has_duration_estimate(self) -> bool:
         return "duration_hours" in self.model_fields_set
 
