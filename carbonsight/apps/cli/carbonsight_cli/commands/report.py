@@ -36,6 +36,7 @@ def report_cmd(
     typer.echo(f"Runs tracked: {s.n_runs} | Observed completed: {s.n_completed}")
     typer.echo(BENCHMARK_LABEL)
     typer.echo(COMPARISON_NOTE)
+    typer.echo("Data transfer is not included on either side.")
     for label, unit, count, actual, base, saved, pct in (
         ("CO2", "kg", s.n_carbon_compared, s.total_estimated_co2_kg,
          s.total_baseline_co2_kg, s.total_co2_saved_kg, s.co2_saved_pct),

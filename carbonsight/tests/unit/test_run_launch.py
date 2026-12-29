@@ -1031,6 +1031,8 @@ def test_resume_reuses_the_folder_under_a_new_run_id(harness, monkeypatch, capsy
     _run(yaml_path, checkpoint=True, resume=earlier)
 
     assert _ckpt_dir(calls["launches"][-1][0]) == f"/ckpt/carbonsight/{earlier}"
+    # Only the resumed run reads the checkpoint folder.
+    assert calls["sized"] == [("my-ckpts", f"carbonsight/{earlier}/")]
     assert len({run.run_id for run in _runs(yaml_path)} - {earlier}) == 1
     errors = capsys.readouterr().err
     assert ("No local record" in errors) is not known

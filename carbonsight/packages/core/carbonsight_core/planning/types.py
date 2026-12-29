@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
+from carbonsight_core.data_transfer import DataMove
+
 
 class JobMode(StrEnum):
     """Instance execution mode."""
@@ -37,8 +39,6 @@ class PlanConstraints:
     max_cost_premium: float = 0.20
     lambda_co2_usd_per_kg: float = 0.0
     cold_start_hours: float = 0.5
-    migration_cost_usd: dict[tuple[str, str], float] = field(default_factory=dict)
-
     allow_spot: bool = True
 
     @classmethod
@@ -51,7 +51,6 @@ class PlanConstraints:
         max_cost_premium: float = 0.20,
         lambda_co2_usd_per_kg: float = 0.0,
         cold_start_hours: float = 0.5,
-        migration_cost_usd: dict[tuple[str, str], float] | None = None,
     ) -> PlanConstraints:
         """Build constraints with deadline = finish_by."""
         return cls(
@@ -61,7 +60,6 @@ class PlanConstraints:
             max_cost_premium=max_cost_premium,
             lambda_co2_usd_per_kg=lambda_co2_usd_per_kg,
             cold_start_hours=cold_start_hours,
-            migration_cost_usd=migration_cost_usd or {},
         )
 
 
@@ -74,6 +72,8 @@ class RegionPlanInput:
     forecast_points: list[dict]
     mapping_confidence: float = 1.0
     forecast_period_seconds: float | None = None
+    move: DataMove | None = None
+    """Moving the job's data here, paid on every launch."""
 
 
 @dataclass(frozen=True, slots=True)

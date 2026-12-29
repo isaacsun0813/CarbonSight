@@ -20,6 +20,7 @@ from carbonsight_cli.commands.run import (
     _run_dynamic_loop,
 )
 from carbonsight_core.cloud.aws.probe import ProbeResult
+from carbonsight_core.data_transfer import DataMove
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
     DynamicEventType,
@@ -994,3 +995,29 @@ def test_status_query_timeout_leaves_job_unknown():
     runner = SkyRunner(lambda *_: "", cwd=None, run_id="owned", run_fn=run)
     assert runner.poll(handle).status is SkyStatus.UNKNOWN
     assert handle.cluster_name == "cs-owned"
+
+
+@pytest.mark.parametrize(("copy_hours", "progress"), [(0.0, 1.75), (1.5, 0.25), (4.0, 0.0)])
+def test_copying_the_data_is_not_progress(copy_hours: float, progress: float) -> None:
+    job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=8.0)
+    [region] = _regions()
+    region = replace(region, move=DataMove(0.0, copy_hours, 0.0))
+    dyn = ScriptedJob(job, _constraints(40.0), [region], [], simulate_preemption=False)
+    clock = FakeClock(T0)
+    polls = [SkyStatus.RUNNING] * 7 + [SkyStatus.PREEMPTED]  # last seen running 1.75h after launch
+    runner = FakeRunner([True, True], [polls, [SkyStatus.CANCELLED]])
+
+    outcome = _loop(dyn, runner, clock)
+
+    [preempted] = [e for e in dyn.events if e.event_type == DynamicEventType.PREEMPT]
+    assert preempted.progress_hours == pytest.approx(progress)
+    assert outcome.status == "interrupted"
+
+
+def test_the_simulation_does_not_count_copy_time_as_progress() -> None:
+    job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=2.0)
+    [region] = _regions()
+    dyn = DynamicJob(job, _constraints(20.0), [replace(region, move=DataMove(0.0, 4.0, 0.0))], [])
+    state = dyn.launch_instance(dyn.make_initial_state(), _spot_decision())
+    assert (state.now_utc, state.progress_hours) == (T0 + timedelta(hours=4), 0.0)
+    assert dyn.advance_work(state, tick_hours=1.0).progress_hours == 1.0

@@ -1,16 +1,24 @@
 """Unit tests for static job planner."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from carbonsight_core.cloud.aws.prices import packaged_prices
+from carbonsight_core.data_transfer import DataMove
+from carbonsight_core.heuristics.data_transfer import AssumedNetwork
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning import (
+    JobMode,
     PlanConstraints,
     RegionPlanInput,
     build_region_plan_inputs,
+    enumerate_candidates,
+    filter_by_priority,
     it_mwh_for_duration,
+    pick_best_candidate,
     plan_static_job,
 )
 from carbonsight_core.planning.dynamic import plan_dynamic_job
@@ -269,3 +277,60 @@ def test_region_whose_forecast_starts_late_is_skipped(late_minutes: int, kept: i
     job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1)
     inputs = build_region_plan_inputs(registry, watt_time, job, _constraints(t0, deadline_hours=2))
     assert len(inputs) == kept
+
+
+def test_start_up_and_copy_time_are_billed() -> None:
+    t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    job = JobSpec(gpu_type="H100", gpu_count=8, duration_hours=2.0)
+    region = RegionPlanInput(
+        "us-east-1", [("PJM", 1.0)], [{"point_time": t0.isoformat(), "value": 100.0}],
+        move=DataMove(20.0, 1.5, 0.0),
+    )
+    constraints = PlanConstraints(
+        deadline_utc=t0 + timedelta(hours=9), now_utc=t0, allow_spot=False, cold_start_hours=0.5,
+    )
+    [candidate] = enumerate_candidates(job, constraints, [region], starts=[t0])
+    rate = packaged_prices().hourly_usd(job, "us-east-1", use_spot=False)
+    assert candidate.cost_usd == pytest.approx(rate * (2.0 + 0.5 + 1.5) + 20.0)
+
+
+def test_spot_utility_charges_start_up_once() -> None:
+    t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    job = JobSpec(gpu_type="H100", gpu_count=8, duration_hours=8.0)
+    points = [{"point_time": t0.isoformat(), "value": 100.0}]
+    regions = [
+        RegionPlanInput("us-west-1", [("CAISO", 1.0)], points),
+        RegionPlanInput(
+            "us-east-1", [("PJM", 1.0)], points,
+            move=DataMove(20.48, AssumedNetwork().hours(1024), 0.0),
+        ),
+    ]
+    constraints = PlanConstraints(deadline_utc=t0 + timedelta(hours=12), now_utc=t0)
+    spot = [c for c in enumerate_candidates(job, constraints, regions, starts=[t0]) if c.mode == JobMode.SPOT]
+    cheapest = min(spot, key=lambda c: c.cost_usd)
+    assert cheapest.cloud_region == "us-east-1"
+    assert pick_best_candidate(spot) == cheapest
+
+
+def test_the_data_move_counts_toward_deadline_cost_carbon_and_budget() -> None:
+    t0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+    job = JobSpec(gpu_type="H100", gpu_count=8, duration_hours=2.0)
+    points = [{"point_time": t0.isoformat(), "value": 100.0}]
+    constraints = PlanConstraints(deadline_utc=t0 + timedelta(hours=6), now_utc=t0, allow_spot=False)
+
+    def candidates(move):
+        region = RegionPlanInput("us-east-1", [("PJM", 1.0)], points, move=move)
+        return enumerate_candidates(job, constraints, [region], starts=[t0])
+
+    [plain] = candidates(None)
+    [moved] = candidates(DataMove(30.0, 1.0, 7.0))
+    rate = packaged_prices().hourly_usd(job, "us-east-1", use_spot=False)
+    assert moved.cost_usd == pytest.approx(plain.cost_usd + 30.0 + rate)
+    assert moved.finish_utc == plain.finish_utc + timedelta(hours=1)
+    assert moved.carbon_kg > plain.carbon_kg + 7.0
+    [late] = candidates(DataMove(0.0, 10.0, 0.0))
+    assert filter_by_priority([late], constraints)[0] == []
+    [unknown] = candidates(DataMove(0.0, 0.0, None))
+    budget = replace(constraints, carbon_budget_kg=1e9)
+    assert not unknown.carbon_complete
+    assert filter_by_priority([unknown], budget)[0] == []
