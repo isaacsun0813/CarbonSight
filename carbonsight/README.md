@@ -148,6 +148,21 @@ Optional: `--gpu-util 0.72` if you know how busy the GPU will be.
 
 Costs are the public list price of the instance your job runs on, without private discounts, Savings Plans or credits. With AWS credentials, `advise`, `run` and `plan-static` read current prices; this needs `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory` and `ec2:DescribeRegions`. Otherwise, or with `--static-pricing`, they use a dated copy of AWS's public price list and estimate Spot at 35% of on-demand. Every output names the source and date. A GPU count AWS does not sell, such as `A100:1`, is rejected.
 
+### Your data
+
+A region away from your data has to copy it, which costs money, time and CO2. `advise`, `run` and `plan-static` find the `s3://` paths in `file_mounts`, `setup` and `run`, read each bucket's region and size, and add the move to every other region. Listing needs `s3:ListBucket`. Only region and size are sent to the hosted service, never a bucket name.
+
+If your script loads data itself, or the paths cannot be read, declare it. This replaces detection:
+
+```yaml
+carbonsight:
+  data:
+    region: us-east-1
+    size_gb: 512
+```
+
+The speed and network energy are assumptions; see [moving the data](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md#moving-the-data).
+
 ## Commands
 
 | Command | Purpose |
@@ -261,6 +276,7 @@ These are CarbonSight's own calls. SkyPilot needs its own permissions to launch.
 | Live prices | `pricing:GetProducts`, `ec2:DescribeSpotPriceHistory`, `ec2:DescribeRegions` |
 | `run` preflight | `ec2:DescribeRegions`, `ec2:DescribeInstanceTypeOfferings`, `servicequotas:GetServiceQuota` |
 | A job that names an `instance_type` | `ec2:GetSpotPlacementScores` |
+| Data in `s3://` paths | `s3:ListBucket` on those buckets |
 | `--probe` | `ec2:RunInstances`, `ec2:TerminateInstances`, `ssm:GetParameter` |
 | `--checkpoint`, on the launched machine | `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` on the bucket |
 

@@ -19,6 +19,7 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 )
 from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.cloud.aws.quota import QuotaChecker
+from carbonsight_core.data_transfer import DataMove, JobTransfer
 from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
 from carbonsight_core.heuristics.base import RankingRequest, RegionPolicy
 from carbonsight_core.heuristics.cost_ceiling import CostCeilingPolicy
@@ -56,6 +57,25 @@ class ImmediateBaseline:
     co2_kg: float | None = None
     forecast: str | None = None
     detail: str = ""
+
+
+def _with_move(row: EstimateResult, move: DataMove | None) -> EstimateResult:
+    """``row`` with the cost and carbon of moving the data there added."""
+    if move is None:
+        return row
+
+    def add(value: float | None, extra: float | None) -> float | None:
+        return value if value is None or extra is None else value + extra
+
+    return row.model_copy(update={
+        "expected_cost_usd": add(row.expected_cost_usd, move.cost_usd),
+        "expected_co2_kg_mean": add(row.expected_co2_kg_mean, move.co2_kg),
+        "expected_co2_kg_p10": add(row.expected_co2_kg_p10, move.co2_kg),
+        "expected_co2_kg_p90": add(row.expected_co2_kg_p90, move.co2_kg),
+        "transfer_cost_usd": move.cost_usd,
+        "transfer_co2_kg": move.co2_kg,
+        "transfer_hours": move.hours,
+    })
 
 
 class AwsRegionRankingService:
@@ -147,23 +167,24 @@ class AwsRegionRankingService:
         """
         estimates: list[EstimateResult] = []
         energy_samples_mwh: list[float] | None = None
+        start = start or datetime.now(UTC)
+        transfer = JobTransfer(self._registry, self._estimator, job, start)
         for entry in self._candidates(
             job, use_spot, region_pin, on_region_skip, require_mapping=True, regions=regions,
         ):
             if energy_samples_mwh is None:
                 energy_samples_mwh = self._estimator.sample_energy_mwh(job)
-            estimates.append(
-                self._estimator.estimate_region(
-                    job,
-                    entry.provider,
-                    entry.region_code,
-                    entry.wt_regions,
-                    entry.confidence,
-                    use_spot=use_spot,
-                    energy_samples_mwh=energy_samples_mwh,
-                    start=start,
-                )
+            row = self._estimator.estimate_region(
+                job,
+                entry.provider,
+                entry.region_code,
+                entry.wt_regions,
+                entry.confidence,
+                use_spot=use_spot,
+                energy_samples_mwh=energy_samples_mwh,
+                start=start,
             )
+            estimates.append(_with_move(row, transfer.to(entry.region_code)))
         return estimates
 
     def immediate_on_demand_baseline(

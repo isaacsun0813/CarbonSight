@@ -21,7 +21,7 @@ from carbonsight_core.hosted import (
     HostedError,
     HostedRankingService,
 )
-from carbonsight_core.models import JobSpec
+from carbonsight_core.models import DataSource, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.watttime import WattTimeAuthError, WattTimeClient
 from conftest import TEST_API_KEY, flat_forecast, grid_registry, served_forecast
@@ -296,3 +296,30 @@ def test_setup_says_a_key_is_unused_beside_a_login(cli, monkeypatch):
         app, ["setup", "--non-interactive", "--api-key-stdin"], input=f"{SENTINEL}\n",
     )
     assert "API key is not used or checked" in result.output
+
+
+def test_data_is_sent_as_region_and_size_and_a_short_job_matches_local(server):
+    job = JobSpec(
+        gpu_type="T4", duration_hours=0.25,
+        data=(DataSource(region="us-east-1", size_gb=10), DataSource(region="us-west-2", size_gb=None)),
+    )
+    request = RankingRequest(max_cost_premium=10)
+    local = AwsRegionRankingService(grid_registry(GRIDS), _forecasts()).rank(job, request)
+    hosted = _hosted(server).rank(job, request)
+    assert server.sent[-1]["data"] == [{"region": "us-east-1", "size_gb": 40.0}]
+    for mine, theirs in zip(local.regions, hosted.regions, strict=True):
+        assert theirs.cloud_region == mine.cloud_region
+        assert theirs.transfer_hours == pytest.approx(mine.transfer_hours)
+        assert theirs.expected_cost_usd == pytest.approx(mine.expected_cost_usd)
+        assert theirs.transfer_co2_kg == pytest.approx(mine.transfer_co2_kg, rel=0.05)
+        # Two significant figures of the one-hour value.
+        assert float(f"{theirs.transfer_co2_kg * 4:.2g}") == pytest.approx(theirs.transfer_co2_kg * 4)
+
+
+@pytest.mark.parametrize("data", [
+    [{"region": "us-east-1", "size_gb": 1, "bucket": "secret"}],
+    [{"region": "us-east-1", "size_gb": -1}],
+    [{"region": "us-east-1", "size_gb": 1}] * 21,
+])
+def test_the_server_refuses_bad_data(api_client, server, data):
+    assert api_client.post("/v1/recommendations", json={"data": data}).status_code == 422

@@ -8,7 +8,7 @@ from carbonsight_core.estimator.power_model import gpu_power_limit_w
 from carbonsight_core.heuristics.base import RankingRequest
 from carbonsight_core.heuristics.missing_data import NoCarbonDataError
 from carbonsight_core.mapping.registry import Registry
-from carbonsight_core.models import EstimateResult, JobSpec
+from carbonsight_core.models import DataSource, EstimateResult, JobSpec
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -20,6 +20,13 @@ router = APIRouter()
 
 # Error messages repeat these values, so they must not be able to break their one line.
 _Code = Annotated[str, Field(max_length=40, pattern=r"^[\w .-]+$")]
+
+
+class _Data(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    region: _Code
+    size_gb: float = Field(ge=0, le=1e9)
 
 
 class RecommendationRequest(BaseModel):
@@ -47,10 +54,17 @@ class RecommendationRequest(BaseModel):
     regions: list[_Code] | None = Field(
         None, max_length=50, description="Rank only these regions, such as those you can launch in.",
     )
+    data: list[_Data] = Field(
+        default_factory=list, max_length=20,
+        description="Where the job's data is and how big; moving it is added to each region.",
+    )
 
 
 def _coarse(row: EstimateResult) -> EstimateResult:
     """Carbon to two significant figures, which blurs the forecast value it came from."""
+    if row.transfer_co2_kg is not None:
+        # With a large size, this value alone would give away the exact rate.
+        row = row.model_copy(update={"transfer_co2_kg": float(f"{row.transfer_co2_kg:.2g}")})
     if not row.carbon_available:
         return row
     exact = row.expected_co2_kg_mean
@@ -82,6 +96,7 @@ def post_recommendations(
         gpu_utilization=req.gpu_utilization,
         num_nodes=req.num_nodes,
         instance_type=req.instance_type,
+        data=tuple(DataSource(region=d.region, size_gb=d.size_gb) for d in req.data),
     )
     try:
         require_aws_shape(job)
