@@ -64,7 +64,7 @@ where = ["packages/core", "apps/cli", "apps/api"]
 include = ["carbonsight_*"]
 
 [tool.setuptools.package-data]
-carbonsight_core = ["cloud/aws/gpu_prices.json", "estimator/gpu_power_specs.json", "mapping/seed_registry.json"]
+carbonsight_core = ["cloud/aws/gpu_prices.json", "cloud/aws/transfer_prices.json", "estimator/gpu_power_specs.json", "mapping/seed_registry.json"]
 carbonsight_cli = ["AGENT_GUIDE.md"]
 
 [tool.ruff]
