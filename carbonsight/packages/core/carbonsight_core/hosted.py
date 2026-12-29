@@ -153,6 +153,13 @@ class HostedRankingService(AwsRegionRankingService):
             payload["carbon_budget_kg"] = request.carbon_budget_kg
         if job.has_duration_estimate:
             payload["duration_hours"] = max(job.duration_hours, HOSTED_MINIMUM_HOURS)
+        # A shorter job is scaled down afterwards, so its data is scaled up first.
+        data_factor = HOSTED_MINIMUM_HOURS / min(job.duration_hours, HOSTED_MINIMUM_HOURS)
+        if job.known_data_gb:
+            payload["data"] = [
+                {"region": region, "size_gb": gb * data_factor}
+                for region, gb in job.known_data_gb.items()
+            ]
         try:
             response = self._api.request("POST", "/v1/recommendations", json=payload)
             try:
@@ -179,6 +186,7 @@ def _scaled(ranking: RegionRanking, hours: float) -> RegionRanking:
             for name in (
                 "expected_cost_usd", "expected_co2_kg_mean",
                 "expected_co2_kg_p10", "expected_co2_kg_p90",
+                "transfer_cost_usd", "transfer_co2_kg", "transfer_hours",
             )
         }
         note = "estimate:scaled from the service's one-hour minimum"

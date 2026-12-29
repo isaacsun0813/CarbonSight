@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
@@ -67,6 +67,7 @@ from carbonsight_core.planning.survival import (
     VirtualInstanceTracker,
     replay_observations,
 )
+from carbonsight_core.planning.utility import move_hours
 from carbonsight_core.region_ranking import AwsRegionRankingService
 from carbonsight_core.scheduler import pick_lowest_carbon_start
 from carbonsight_core.spot_history import SpotObservationStore, StoredObservation
@@ -87,6 +88,7 @@ from carbonsight_cli.commands.job_setup import (
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
+    resolve_job_data,
     resolve_preferences,
     resolve_registry_file,
     strip_carbonsight_only_yaml_keys,
@@ -779,7 +781,10 @@ def _run_dynamic_loop(
                 state = dyn.fallback_to_ondemand(state, decision, run_to_completion=False)
             else:
                 state = dyn.launch_instance(state, decision, provisioned_at=provisioned_at)
-            state = replace(state, now_utc=provisioned_at)
+            # The job copies its data first, so that time is not progress. ``state.now_utc`` is
+            # when work starts, and ticks before it count for nothing.
+            copy_hours = move_hours(dyn.region_map[chosen.region])
+            state = replace(state, now_utc=provisioned_at + timedelta(hours=copy_hours))
             wait(poll_seconds)
     except KeyboardInterrupt:
         out.interrupted = True
@@ -1359,6 +1364,15 @@ def _prepare_launch_context(yaml_path: Path, options: LaunchOptions) -> _LaunchC
             err=True,
         )
         raise typer.Exit(1)
+    # A new run's checkpoint folder is empty; a resumed one is read at every launch.
+    resumed = [checkpoint.uri] if checkpoint and options.resume else []
+    job = resolve_job_data(job, task, config, extra_paths=resumed)
+    if checkpoint and options.use_spot:
+        typer.echo(
+            "A restart in another region also pays to read the checkpoints, which is not "
+            "included (their size is not known in advance).",
+            err=True,
+        )
     if not options.skip_preflight and not HAS_BOTO:
         typer.echo(f"Warning: AWS quota and region checks skipped. Run: {LAUNCH_INSTALL}", err=True)
 

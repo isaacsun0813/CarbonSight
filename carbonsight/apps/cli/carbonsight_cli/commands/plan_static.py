@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import typer
+import yaml
 from carbonsight_core.cloud.aws.gpu_catalog import (
     aws_instance_for_job,
     aws_job_estimate_unavailable,
@@ -29,6 +30,7 @@ from carbonsight_cli.commands.job_setup import (
     resolve_carbon_budget_kg,
     resolve_carbon_price,
     resolve_finish_by,
+    resolve_job_data,
     resolve_preferences,
     resolve_registry_file,
 )
@@ -83,6 +85,7 @@ def run_static_plan(
     config = load_config(live_pricing=live_pricing, static_pricing=static_pricing)
     require_watttime_login(config)
     max_cost_premium, _ = resolve_preferences(config, max_cost_premium, None, default_spot=None)
+    job = resolve_job_data(job, yaml.safe_load(yaml_path.read_text()) or {}, config)
 
     registry = load_registry(rpath)
     constraints = PlanConstraints.from_finish_by(

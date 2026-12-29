@@ -114,6 +114,10 @@ def harness(tmp_path: Path, monkeypatch):
         now += timedelta(hours=1)
         return 0
 
+    monkeypatch.setattr(job_setup, "S3DataReader", lambda config: SimpleNamespace(
+        bucket_region=lambda bucket: "eu-north-1",
+        size_gb=lambda bucket, prefix, region: calls.setdefault("sized", []).append((bucket, prefix)),
+    ))
     monkeypatch.setattr(job_setup, "Registry", FakeRegistry)
     monkeypatch.setattr(job_setup, "DEFAULT_REGISTRY_PATH", registry_path)
     monkeypatch.setattr(
@@ -229,7 +233,7 @@ def test_launch_refuses_without_carbon_data(harness, monkeypatch, capsys, case):
         _run(yaml_path, use_spot=False, **overrides)
 
     assert excinfo.value.exit_code == 1
-    [line] = capsys.readouterr().err.strip().splitlines()
+    *_, line = capsys.readouterr().err.strip().splitlines()
     assert line.startswith("Error: ")
     assert calls["launches"] == []
 
@@ -950,7 +954,7 @@ def test_advise_refuses_without_carbon_data(harness, monkeypatch, error):
     result = CliRunner().invoke(app, ["advise", "--yaml", str(yaml_path), "--json"])
     assert result.exit_code == 1
     assert result.stdout == ""
-    [line] = result.stderr.strip().splitlines()
+    *_, line = result.stderr.strip().splitlines()
     assert str(error) in line
 
 
@@ -1027,6 +1031,8 @@ def test_resume_reuses_the_folder_under_a_new_run_id(harness, monkeypatch, capsy
     _run(yaml_path, checkpoint=True, resume=earlier)
 
     assert _ckpt_dir(calls["launches"][-1][0]) == f"/ckpt/carbonsight/{earlier}"
+    # Only the resumed run reads the checkpoint folder.
+    assert calls["sized"] == [("my-ckpts", f"carbonsight/{earlier}/")]
     assert len({run.run_id for run in _runs(yaml_path)} - {earlier}) == 1
     errors = capsys.readouterr().err
     assert ("No local record" in errors) is not known

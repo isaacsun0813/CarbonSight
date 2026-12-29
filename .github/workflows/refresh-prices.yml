@@ -17,22 +17,23 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Rebuild the price file
+      - name: Rebuild the price files
         run: python carbonsight/scripts/refresh_aws_prices.py
       - name: Open a pull request if it changed
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          file=carbonsight/packages/core/carbonsight_core/cloud/aws/gpu_prices.json
+          dir=carbonsight/packages/core/carbonsight_core/cloud/aws
+          files=("$dir/gpu_prices.json" "$dir/transfer_prices.json")
           # The publication date changes daily even when no price does.
-          if git diff --quiet -I'"as_of"' -- "$file"; then
+          if git diff --quiet -I'"as_of"' -- "${files[@]}"; then
             exit 0
           fi
           branch="refresh-aws-prices-${GITHUB_RUN_ID}"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$branch"
-          git commit -m "chore: refresh AWS GPU prices" -- "$file"
+          git commit -m "chore: refresh AWS prices" -- "${files[@]}"
           git push origin "$branch"
-          gh pr create --head "$branch" --title "chore: refresh AWS GPU prices" \
+          gh pr create --head "$branch" --title "chore: refresh AWS prices" \
             --body "Rebuilt from AWS's public price list by scripts/refresh_aws_prices.py."

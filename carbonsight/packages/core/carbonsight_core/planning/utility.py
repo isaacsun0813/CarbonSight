@@ -6,7 +6,7 @@ from carbonsight_core.cloud.aws.prices import PriceTable
 from carbonsight_core.estimator.carbon_model import LB_TO_KG, it_mwh, time_weighted_moer
 from carbonsight_core.estimator.power_model import expected_it_power_w
 from carbonsight_core.models import JobSpec
-from carbonsight_core.planning.types import JobMode, RegionPlanInput
+from carbonsight_core.planning.types import JobMode, PlanConstraints, RegionPlanInput
 
 
 def parse_forecast_utc(ts: str) -> datetime:
@@ -35,6 +35,24 @@ def estimate_window_carbon_kg(
     energy_mwh = it_mwh_for_duration(job, duration_hours)
     carbon_kg = moer_lb * energy_mwh * LB_TO_KG
     return carbon_kg, moer_lb
+
+
+def move_hours(region: RegionPlanInput) -> float:
+    return region.move.hours if region.move else 0.0
+
+
+def move_usd(region: RegionPlanInput) -> float:
+    return region.move.cost_usd if region.move else 0.0
+
+
+def move_co2_kg(region: RegionPlanInput) -> float | None:
+    """CO2 of the data move; None when it is not known."""
+    return region.move.co2_kg if region.move else 0.0
+
+
+def startup_hours(constraints: PlanConstraints, region: RegionPlanInput) -> float:
+    """Hours from a launch in ``region`` until work starts: cold start, then the data move."""
+    return constraints.cold_start_hours + move_hours(region)
 
 
 def forecast_window_carbon(

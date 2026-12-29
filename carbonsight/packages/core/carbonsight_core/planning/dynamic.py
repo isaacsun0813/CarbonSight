@@ -9,6 +9,8 @@ from functools import partial
 
 from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.models import JobSpec
+from carbonsight_core.planning.constraints import filter_by_priority
+from carbonsight_core.planning.static import enumerate_candidates
 from carbonsight_core.planning.survival import (
     DEFAULT_BUCKET_HOURS,
     NelsonAalenModel,
@@ -23,6 +25,7 @@ from carbonsight_core.planning.types import (
     DynamicPlanResult,
     JobMode,
     JobRuntimeState,
+    PlanCandidate,
     PlanConstraints,
     RegionPlanInput,
     SchedulerCandidate,
@@ -34,21 +37,27 @@ from carbonsight_core.planning.utility import (
     cheapest_ondemand_rate,
     deadline_pressure,
     forecast_window_carbon,
+    move_co2_kg,
+    move_hours,
+    move_usd,
     parse_forecast_utc,
     priced_regions,
     progress_value,
+    startup_hours,
 )
 
 
 def safety_net_triggered(
     state: JobRuntimeState,
     constraints: PlanConstraints,
+    *,
+    transfer_hours: float = 0.0,
 ) -> bool:
-    """SkyNomad Safety Net: slack < remaining work + 2*cold_start."""
+    """SkyNomad Safety Net: slack < remaining work + 2*(cold start + data move)."""
     remaining_work = max(0.0, state.total_work_hours - state.progress_hours)
     remaining_time = (constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
     slack = remaining_time - remaining_work
-    return slack < 2.0 * constraints.cold_start_hours
+    return slack < 2.0 * (constraints.cold_start_hours + transfer_hours)
 
 
 def _moer_at_time(forecast_points: list[dict], at: datetime) -> float:
@@ -88,7 +97,6 @@ def _scheduler_candidate_for_region(
     region: RegionPlanInput,
     trackers: dict[str, VirtualInstanceTracker],
     now_utc: datetime,
-    checkpoint_region: str,
     region_code: str,
     mode: JobMode,
     prices: PriceTable,
@@ -98,7 +106,7 @@ def _scheduler_candidate_for_region(
         return None
     moer = _moer_at_time(region.forecast_points, now_utc)
     carb_rate = carbon_rate_kg_per_hr(job, moer)
-    migration = _migration_cost(constraints, checkpoint_region, region.cloud_region)
+    migration = move_usd(region)
     use_spot = mode == JobMode.SPOT
     cost_rate = prices.hourly_usd(job, region.cloud_region, use_spot=use_spot)
     if cost_rate is None:
@@ -118,30 +126,19 @@ def _scheduler_candidate_for_region(
     )
 
 
-def _migration_cost(
-    constraints: PlanConstraints,
-    from_region: str,
-    to_region: str,
-) -> float:
-    if not from_region or from_region == to_region:
-        return 0.0
-    return constraints.migration_cost_usd.get((from_region, to_region), 0.0)
-
-
 def _build_scheduler_candidates(
     job: JobSpec,
     constraints: PlanConstraints,
     regions: list[RegionPlanInput],
     trackers: dict[str, VirtualInstanceTracker],
     now_utc: datetime,
-    checkpoint_region: str,
     prices: PriceTable,
 ) -> list[SchedulerCandidate]:
     candidates: list[SchedulerCandidate] = []
     for region in regions:
         moer = _moer_at_time(region.forecast_points, now_utc)
         carb_rate = carbon_rate_kg_per_hr(job, moer)
-        migration = _migration_cost(constraints, checkpoint_region, region.cloud_region)
+        migration = move_usd(region)
         spot_cost = prices.hourly_usd(job, region.cloud_region, use_spot=True)
         od_cost = prices.hourly_usd(job, region.cloud_region, use_spot=False)
         lifetime = trackers[region.cloud_region].predict_lifetime_hours(now_utc)
@@ -189,22 +186,6 @@ def _current_utility(
     )
 
 
-def _fallback_ondemand_cost(
-    state: JobRuntimeState,
-    constraints: PlanConstraints,
-    candidate: SchedulerCandidate,
-    remaining_work_hours: float,
-) -> float:
-    finish_hours = remaining_work_hours + constraints.cold_start_hours
-    compute = candidate.cost_rate_usd_per_hr * finish_hours
-    carbon = (
-        constraints.lambda_co2_usd_per_kg
-        * candidate.carbon_rate_kg_per_hr
-        * finish_hours
-    )
-    return compute + candidate.migration_usd + carbon
-
-
 def pick_next_state(
     state: JobRuntimeState,
     constraints: PlanConstraints,
@@ -213,7 +194,7 @@ def pick_next_state(
     c_od_min: float,
     spot_regions: Sequence[str] | None = None,
 ) -> SchedulerDecision:
-    """One scheduling step: Safety Net forces on-demand fallback, else pick best utility > current."""
+    """One scheduling step: pick the best utility above the current state's."""
     remaining_work = max(0.0, state.total_work_hours - state.progress_hours)
     remaining_time = (constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
     theta = deadline_pressure(remaining_work, remaining_time)
@@ -223,31 +204,6 @@ def pick_next_state(
     # total_work_hours, which is a duration and deflates v_t at the first decision.
     theta_bar = state.progress_hours / max(elapsed, 1e-9) if elapsed > 0 else 1.0
     v_t = progress_value(theta, theta_bar, c_od_min)
-
-    should_force_ondemand = safety_net_triggered(state, constraints)
-    if should_force_ondemand:
-        best: SchedulerCandidate | None = None
-        best_cost = float("inf")
-        for c in candidates:
-            if c.mode != JobMode.ON_DEMAND:
-                continue
-            cost = _fallback_ondemand_cost(state, constraints, c, remaining_work)
-            if cost < best_cost:
-                best_cost = cost
-                best = c
-        if best is None:
-            return SchedulerDecision(
-                chosen=None,
-                safety_net=True,
-                utility=0.0,
-                reason="safety_net triggered but no on-demand candidates",
-            )
-        return SchedulerDecision(
-            chosen=best,
-            safety_net=True,
-            utility=best_cost,
-            reason="safety_net forced on-demand fallback",
-        )
 
     current_candidate = SchedulerCandidate(
         region=state.region,
@@ -303,6 +259,8 @@ def _run_ondemand_to_completion(
     forecast_carbon: Callable[[RegionPlanInput, datetime, datetime], float],
     events: list[DynamicPlanEvent],
     *,
+    startup: float,
+    move_carbon_kg: float,
     event_type: DynamicEventType = DynamicEventType.SAFETY_NET,
 ) -> JobRuntimeState:
     remaining = max(0.0, state.total_work_hours - state.progress_hours)
@@ -315,12 +273,12 @@ def _run_ondemand_to_completion(
         # Never simulate past the deadline: cold start and work stop there, and
         # ``finalize`` reports whatever progress was made as a missed deadline.
         cold_hours = min(
-            constraints.cold_start_hours,
+            startup,
             max((constraints.deadline_utc - now).total_seconds() / 3600.0, 0.0),
         )
         cold_end = now + timedelta(hours=cold_hours)
         cost_delta += chosen.cost_rate_usd_per_hr * cold_hours
-        carbon_delta += forecast_carbon(region_input, now, cold_end)
+        carbon_delta += forecast_carbon(region_input, now, cold_end) + move_carbon_kg
         now = cold_end
         events.append(
             DynamicPlanEvent(
@@ -397,7 +355,6 @@ class DynamicJob:
         regions: list[RegionPlanInput],
         events: list[DynamicPlanEvent],
         *,
-        checkpoint_region: str | None = None,
         simulate_preemption: bool = True,
         observations: Mapping[str, Sequence[SpotObservation]] | None = None,
         on_observation: Callable[[str, SpotObservation], None] | None = None,
@@ -437,7 +394,7 @@ class DynamicJob:
             for region, tracker in self.trackers.items():
                 tracker.on_observation = partial(on_observation, region)
         self.c_od_min = cheapest_ondemand_rate(regions, job, self.prices)
-        self.checkpoint = checkpoint_region or ""
+        self.checkpoint = ""
         self.initial_launch: SchedulerCandidate | None = None
         self.spot_run_start: datetime | None = None
         self.spot_lifetime_budget: float = 0.0
@@ -461,16 +418,18 @@ class DynamicJob:
     ) -> SchedulerDecision:
         """One scheduling decision over all (region, mode) candidates."""
         self._refresh_priors()
+        shortest_move = min(map(move_hours, self.regions), default=0.0)
+        if safety_net_triggered(state, self.constraints, transfer_hours=shortest_move):
+            return self._safety_net_decision(state)
         candidates = _build_scheduler_candidates(
             self.job,
             self.constraints,
-            self.regions,
+            self._regions_in_time(state),
             self.trackers,
             state.now_utc,
-            self.checkpoint,
             self.prices,
         )
-        if self.job.gpu_count == 0 and not safety_net_triggered(state, self.constraints):
+        if self.job.gpu_count == 0:
             spot = [
                 candidate for candidate in candidates if candidate.mode is JobMode.SPOT
                 and (spot_regions is None or candidate.region in spot_regions)
@@ -481,6 +440,49 @@ class DynamicJob:
         return pick_next_state(
             state, self.constraints, candidates, c_od_min=self.c_od_min, spot_regions=spot_regions,
         )
+
+    def _regions_in_time(self, state: JobRuntimeState) -> list[RegionPlanInput]:
+        """The regions where a launch now, data move included, can still meet the deadline."""
+        remaining = state.total_work_hours - state.progress_hours
+        time_left = (self.constraints.deadline_utc - state.now_utc).total_seconds() / 3600.0
+        return [r for r in self.regions if startup_hours(self.constraints, r) + remaining <= time_left]
+
+    def _on_demand_options(
+        self, state: JobRuntimeState, starts: Sequence[datetime],
+    ) -> list[PlanCandidate]:
+        """On-demand ways to finish the remaining work within the deadline and cost limits.
+
+        If none meets the deadline, the ones that finish first.
+        """
+        remaining = max(0.0, state.total_work_hours - state.progress_hours)
+        constraints = replace(self.constraints, allow_spot=False, carbon_budget_kg=None)
+        candidates = enumerate_candidates(
+            self.job.model_copy(update={"duration_hours": remaining}),
+            constraints, self.regions, starts=starts, prices=self.prices,
+        )
+        feasible, _ = filter_by_priority(candidates, constraints)
+        if feasible or not candidates:
+            return feasible
+        earliest = min(c.finish_utc for c in candidates)
+        return [c for c in candidates if c.finish_utc == earliest]
+
+    def _safety_net_decision(self, state: JobRuntimeState) -> SchedulerDecision:
+        options = self._on_demand_options(state, [state.now_utc])
+        if not options:
+            return SchedulerDecision(None, True, 0.0, "safety_net triggered but no on-demand candidates")
+        best = min(options, key=lambda c: (c.cost_usd, c.carbon_kg))
+        chosen = _scheduler_candidate_for_region(
+            self.job, self.constraints, self.region_map[best.cloud_region], self.trackers,
+            state.now_utc, best.cloud_region, JobMode.ON_DEMAND, self.prices,
+        )
+        return SchedulerDecision(chosen, True, best.cost_usd, "safety_net forced on-demand fallback")
+
+    def _move_carbon_kg(self, region: RegionPlanInput) -> float:
+        kg = move_co2_kg(region)
+        if kg is None:
+            self.forecast_coverage_complete = False
+            return 0.0
+        return kg
 
     def _preempt(self, state: JobRuntimeState, notes: str) -> JobRuntimeState:
         """Record a preemption and fall back to idle at the checkpoint region."""
@@ -529,7 +531,6 @@ class DynamicJob:
             region_input,
             self.trackers,
             state.now_utc,
-            self.checkpoint,
             state.region,
             state.mode,
             self.prices,
@@ -611,6 +612,8 @@ class DynamicJob:
         region_input = self.region_map[chosen.region]
         return _run_ondemand_to_completion(
             state, self.constraints, chosen, region_input, self._forecast_carbon, self.events,
+            startup=startup_hours(self.constraints, region_input),
+            move_carbon_kg=self._move_carbon_kg(region_input),
         )
 
     def wait_tick(
@@ -660,9 +663,13 @@ class DynamicJob:
         if self.initial_launch is None:
             self.initial_launch = chosen
         region_input = self.region_map[chosen.region]
-        launch_cost = chosen.migration_usd + chosen.cost_rate_usd_per_hr * constraints.cold_start_hours
-        cold_end = state.now_utc + timedelta(hours=constraints.cold_start_hours)
-        cold_carbon = self._forecast_carbon(region_input, state.now_utc, cold_end)
+        startup = startup_hours(constraints, region_input)
+        launch_cost = chosen.migration_usd + chosen.cost_rate_usd_per_hr * startup
+        cold_end = state.now_utc + timedelta(hours=startup)
+        cold_carbon = (
+            self._forecast_carbon(region_input, state.now_utc, cold_end)
+            + self._move_carbon_kg(region_input)
+        )
         self.events.append(
             DynamicPlanEvent(
                 time_utc=cold_end,
@@ -752,7 +759,6 @@ def plan_dynamic_job(
     regions: list[RegionPlanInput],
     *,
     tick_hours: float = 1.0,
-    checkpoint_region: str | None = None,
     observations: Mapping[str, Sequence[SpotObservation]] | None = None,
     lifetime_bucket_hours: float = DEFAULT_BUCKET_HOURS,
     advisor_bands: Mapping[str, int] | None = None,
@@ -783,7 +789,6 @@ def plan_dynamic_job(
         constraints,
         regions,
         [],
-        checkpoint_region=checkpoint_region,
         observations=observations,
         lifetime_bucket_hours=lifetime_bucket_hours,
         advisor_bands=advisor_bands,

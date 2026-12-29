@@ -1,4 +1,4 @@
-"""Rebuild the packaged GPU price file from AWS's public price list. No credentials needed."""
+"""Rebuild the packaged price files from AWS's public price list. No credentials needed."""
 
 import argparse
 import csv
@@ -12,7 +12,16 @@ from urllib.request import urlopen
 
 PACKAGE = Path(__file__).resolve().parents[1] / "packages" / "core" / "carbonsight_core"
 SOURCE_URL = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonEC2/current/{region}/index.csv"
+TRANSFER_URL = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSDataTransfer/current/index.csv"
 PREAMBLE_LINES = 5
+# A blank "Cross-Region DT Type" leaves out the dearer Multipath Resilience rows.
+TRANSFER_WANTED = {
+    "TermType": "OnDemand", "Transfer Type": "InterRegion Outbound", "Unit": "GB",
+    "From Location Type": "AWS Region", "To Location Type": "AWS Region",
+    "Cross-Region DT Type": "",
+}
+# A Local Zone that the list files as a region.
+NOT_A_REGION = "us-west-2-lax-1"
 # The list gives a GPU count but no GPU name.
 FAMILY_GPUS = {
     "g4dn": "T4", "g5": "A10G", "g6": "L4", "g6e": "L40S", "p4d": "A100", "p4de": "A100-80GB",
@@ -26,9 +35,8 @@ WANTED = {
 }
 
 
-def parse_price_list(lines: Iterable[str]) -> tuple[str, dict[str, dict]]:
-    """Return the publication date and the GPU instances priced in one region's list."""
-    lines = iter(lines)
+def publication_date(lines: Iterator[str]) -> str:
+    """Read the lines above the CSV header."""
     published = None
     for _ in range(PREAMBLE_LINES):
         row = next(csv.reader([next(lines)]))
@@ -36,6 +44,13 @@ def parse_price_list(lines: Iterable[str]) -> tuple[str, dict[str, dict]]:
             published = row[1]
     if published is None:
         raise ValueError("price list has no publication date")
+    return published
+
+
+def parse_price_list(lines: Iterable[str]) -> tuple[str, dict[str, dict]]:
+    """Return the publication date and the GPU instances priced in one region's list."""
+    lines = iter(lines)
+    published = publication_date(lines)
     instances: dict[str, dict] = {}
     for row in csv.DictReader(lines):
         if any(row[column] != value for column, value in WANTED.items()):
@@ -80,36 +95,80 @@ def build_price_file(regions: Iterable[tuple[str, Iterable[str]]]) -> dict:
     }
 
 
+def build_transfer_file(lines: Iterable[str], destinations: Iterable[str]) -> dict:
+    """Price per GB from every AWS region. Raises on a conflict or a gap between ``destinations``."""
+    lines = iter(lines)
+    published = publication_date(lines)
+    destinations = set(destinations)
+    prices: dict[str, dict[str, float]] = {}
+    for row in csv.DictReader(lines):
+        if any(row[column] != value for column, value in TRANSFER_WANTED.items()):
+            continue
+        source, destination = row["From Region Code"], row["To Region Code"]
+        if source == NOT_A_REGION or destination not in destinations:
+            continue
+        price = float(row["PricePerUnit"])
+        if prices.setdefault(source, {}).setdefault(destination, price) != price:
+            raise ValueError(f"conflicting prices from {source} to {destination}")
+    missing = [
+        f"{source} to {destination}"
+        for source in sorted(destinations)
+        for destination in sorted(destinations - {source})
+        if destination not in prices.get(source, {})
+    ]
+    if missing:
+        raise ValueError(f"no transfer price for: {', '.join(missing[:5])}")
+    return {
+        "as_of": published,
+        "source_url": TRANSFER_URL,
+        "usd_per_gb": {source: dict(sorted(prices[source].items())) for source in sorted(prices)},
+    }
+
+
 def seed_regions() -> list[str]:
     payload = json.loads((PACKAGE / "mapping" / "seed_registry.json").read_text())
     return [entry["region_code"] for entry in payload["regions"] if entry["provider"] == "aws"]
 
 
 @contextmanager
-def price_list(region: str, source_dir: Path | None) -> Iterator[Iterable[str]]:
-    """One region's list as a line stream; the files are too large to load whole."""
+def price_list(url: str, filename: str, source_dir: Path | None) -> Iterator[Iterable[str]]:
+    """One price list as a line stream; the files are too large to load whole."""
     if source_dir is not None:
-        with (source_dir / f"{region}.csv").open(encoding="utf-8", newline="") as lines:
+        with (source_dir / filename).open(encoding="utf-8", newline="") as lines:
             yield lines
     else:
-        with urlopen(SOURCE_URL.format(region=region), timeout=300) as response:
+        with urlopen(url, timeout=300) as response:
             yield io.TextIOWrapper(response, encoding="utf-8", newline="")
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source-dir", type=Path, help="read <region>.csv files already downloaded")
+    parser.add_argument(
+        "--source-dir", type=Path,
+        help="read <region>.csv and dt.csv (data transfer) files already downloaded",
+    )
+    parser.add_argument("--only", choices=["gpu", "transfer"], help="rebuild one file")
     parser.add_argument("--output", type=Path, default=PACKAGE / "cloud" / "aws" / "gpu_prices.json")
+    parser.add_argument(
+        "--transfer-output", type=Path, default=PACKAGE / "cloud" / "aws" / "transfer_prices.json",
+    )
     args = parser.parse_args(argv)
 
     def regions() -> Iterator[tuple[str, Iterable[str]]]:
         for region in seed_regions():
             print(f"reading {region}", file=sys.stderr)
-            with price_list(region, args.source_dir) as lines:
+            url = SOURCE_URL.format(region=region)
+            with price_list(url, f"{region}.csv", args.source_dir) as lines:
                 yield region, lines
 
-    document = build_price_file(regions())
-    args.output.write_text(json.dumps(document, indent=1) + "\n")
+    if args.only != "transfer":
+        document = build_price_file(regions())
+        args.output.write_text(json.dumps(document, indent=1) + "\n")
+    if args.only != "gpu":
+        print("reading data transfer prices", file=sys.stderr)
+        with price_list(TRANSFER_URL, "dt.csv", args.source_dir) as lines:
+            document = build_transfer_file(lines, seed_regions())
+        args.transfer_output.write_text(json.dumps(document, indent=1) + "\n")
 
 
 if __name__ == "__main__":

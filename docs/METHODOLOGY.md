@@ -34,10 +34,27 @@ The model covers each node's IT power:
 
 These are assumptions, not measurements. Maximum board power comes from [`gpu_power_specs.json`](../carbonsight/packages/core/carbonsight_core/estimator/gpu_power_specs.json), which links each vendor source and records its review date. An L4 is 72 W and AWS's A10G is 300 W. Unqualified `A100`, `V100`, `H100` and `H200` take the highest cataloged variant. An unknown GPU needs `carbonsight.gpu_power_limit_w` in the job YAML (`gpu_power_limit_w` in the API). To update the catalog, check the vendor document, keep exact variant names, update `reviewed_on` and run `tests/unit/test_gpu_power.py`.
 
+## Moving the data
+
+A region that does not hold the job's data has to read it from where it is. CarbonSight adds that move to the region's cost, CO2 and finish time, before the cost ceiling is applied:
+
+- **Where the data is.** The `s3://` paths in `file_mounts`, `setup` and `run`. The bucket's region is read from S3 without a login, and the size by listing the files with yours, up to 20,000 files (the size is then a lower bound). `carbonsight.data` (`region` and `size_gb`) replaces this. A region or size that cannot be read is reported, never counted as zero. 1 GB is 1024^3 bytes.
+- **Cost:** GB times AWS's public price between the two regions, from `transfer_prices.json`. For the few pairs AWS publishes no price for, the source region's highest price is used.
+- **Time:** GB at an assumed speed.
+- **CO2:** GB times the network energy per GB, times the average forecast emissions rate over the job of the grid **where the data is**. Without a forecast there, the move's CO2 is left out and reported.
+
+| Value | Source | Status |
+|---|---|---|
+| 0.06 kWh/GB for 2015, halving about every 2 years since 2000 (developed countries) | [Aslan, Mayers, Koomey and France 2018](https://doi.org/10.1111/jiec.12630) | Both figures are in the abstract. Full text not read. |
+| 0.0013 kWh/GB for 2026 | Ours: `0.06 * 0.5 ** ((2026 - 2015) / 2)` | An 11-year extrapolation, **not a published figure**. We found no current measurement. It covers core and access networks, not AWS's own backbone. |
+| 5 Gbps | [AWS's limit for one flow](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ec2-instance-network-bandwidth.html) outside a cluster placement group | A limit, used as an assumed speed. Small instances are slower and parallel flows on large ones faster. |
+
+The estimate counts one copy, one way. It leaves out copying results back, storage at the destination, and reading checkpoints after a restart. Planners count the move on every launch, and bill the machine while it starts and copies. A job without `duration` compares one hour of compute plus the whole move.
+
 ## What is excluded
 
 - Cooling, electrical losses and other facility overhead. CarbonSight assumes no PUE (facility power divided by IT power), because it has no measurements for any AWS facility.
-- Network equipment outside the node, storage services and data transfer.
+- Storage services, and network equipment outside the node except for [moving the data](#moving-the-data).
 - Embodied carbon from building the hardware.
 
 ## Reading the p10 to p90 range
@@ -54,7 +71,7 @@ Confidence is `0.35 × source + 0.25 × geography + 0.25 × grid stability + 0.1
 
 ## Prices
 
-The cost is the hourly public list price of the whole instance, times nodes and hours. It leaves out private discounts, Savings Plans, credits, storage and transfer. The instance is the smallest one with the requested GPU count that meets the CPU and memory request.
+The cost is the hourly public list price of the whole instance, times nodes and hours. It leaves out private discounts, Savings Plans, credits and storage, and adds [moving the data](#moving-the-data). The instance is the smallest one with the requested GPU count that meets the CPU and memory request.
 
 - **Live**, when boto3 finds credentials: AWS's on-demand prices and the cheapest current Spot price per region. Any API error switches every region to the packaged list, so the two are never compared with each other.
 - **Packaged**, otherwise or with `--static-pricing`: a dated copy of AWS's public price list in `gpu_prices.json`. Spot is estimated as 35% of on-demand, a flat guess.
@@ -63,7 +80,7 @@ Every output names the source and date.
 
 ## Savings
 
-The benchmark is the same job modeled as starting at once, on-demand, in the cheapest eligible region. Eligibility follows the registry, any region you pinned and the AWS checks that ran. The benchmark is saved before launch, with its price and forecast.
+The benchmark is the same job modeled as starting at once, on-demand, in the cheapest eligible region. Eligibility follows the registry, any region you pinned and the AWS checks that ran. The benchmark is saved before launch, with its price and forecast. Data transfer is not included on either side.
 
 After the job, CarbonSight takes the run's duration and region from SkyPilot, averages **historical** MOER over that window, and multiplies by the power model's expected draw. The reported saving is benchmark minus run; positive means below the benchmark. Both sides are estimates: no energy is metered, and the benchmark never ran. Call the result estimated, never measured or offset.
 

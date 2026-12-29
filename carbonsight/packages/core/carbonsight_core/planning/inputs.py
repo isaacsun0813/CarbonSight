@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import math
 
-from carbonsight_core.estimator.carbon_model import MAX_MOER_GAP_SECONDS, sample_period
+from carbonsight_core.data_transfer import TransferEstimator
+from carbonsight_core.estimator.carbon_model import (
+    MAX_MOER_GAP_SECONDS,
+    JobCarbonEstimator,
+    sample_period,
+)
 from carbonsight_core.mapping.registry import Registry
 from carbonsight_core.models import JobSpec
 from carbonsight_core.planning.types import PlanConstraints, RegionPlanInput
@@ -31,6 +36,9 @@ def build_region_plan_inputs(
     horizon_hours = max(1, min(horizon_hours, MAX_FORECAST_HOURS))
     allowed = frozenset(region_codes) if region_codes else None
     inputs: list[RegionPlanInput] = []
+    transfer = TransferEstimator(registry, JobCarbonEstimator(watt_time)).for_job(
+        job, constraints.now_utc,
+    )
 
     for entry in registry.iter_plannable_aws_regions(allowed):
         try:
@@ -82,6 +90,7 @@ def build_region_plan_inputs(
                 forecast_points=points,
                 mapping_confidence=entry.s_source,
                 forecast_period_seconds=common_period,
+                move=transfer.to(entry.region_code),
             )
         )
     return inputs
