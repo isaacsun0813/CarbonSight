@@ -70,7 +70,7 @@ With `finish_by`, `run` follows these rules. Handling of Spot and the deadline d
 
 Once on on-demand, the job stays there until it is done.
 
-A Spot launch leaves time to recover if a reclaim just before the end can still be noticed (5 minutes), the job started and its data copied again, and the lost work redone: all of it without `--checkpoint`, otherwise an assumed 15 minutes since the last save. After a real reclaim, `run` instead reads when the newest file landed in this run's checkpoint folder and counts work up to then. No save since the machine started working means none of its work is counted. It cannot see whether your script loads the save, or whether a save made of several files was only partly uploaded. If the folder cannot be read, the 15 minutes is assumed. The 5 and 15 minutes are assumptions, not measurements. With a deadline, have your script save at least every 15 minutes: the plan does not allow for losing more.
+A Spot launch leaves time to recover if a reclaim just before the end can still be noticed (5 minutes), the job started and its data copied again, and the lost work redone: all of it without `--checkpoint`, otherwise an assumed 15 minutes since the last save. The 5 and 15 minutes are assumptions, not measurements. With a deadline, have your script save at least every 15 minutes: the plan does not allow for losing more.
 
 ## What is excluded
 

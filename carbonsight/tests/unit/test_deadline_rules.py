@@ -1,4 +1,4 @@
-"""The deadline rules: normal region, clean Spot, on-demand start."""
+"""The deadline rules: clean Spot, on-demand start."""
 
 import math
 from dataclasses import replace
@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from carbonsight_core.cloud.aws.prices import packaged_prices
 from carbonsight_core.data_transfer import DataMove
-from carbonsight_core.heuristics.normal_region import NormalRegionRule
 from carbonsight_core.heuristics.on_demand_start import GreenestStart
 from carbonsight_core.heuristics.spot_region import GreenestCleanSpot
 from carbonsight_core.models import JobSpec
@@ -21,16 +20,6 @@ from carbonsight_core.planning import (
 )
 
 T0 = datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
-
-
-@pytest.mark.parametrize(("pinned", "data", "cheapest", "expected"), [
-    ("eu-west-1", "us-east-1", "us-west-2", ("eu-west-1", "pinned in your job")),
-    (None, "us-east-1", "us-west-2", ("us-east-1", "where your data is")),
-    (None, None, "us-west-2", ("us-west-2", "cheapest on-demand region")),
-    (None, None, None, None),
-])
-def test_normal_region_order(pinned, data, cheapest, expected) -> None:
-    assert NormalRegionRule().choose(pinned, data, lambda: cheapest) == expected
 
 
 @pytest.mark.parametrize(("options", "normal", "expected"), [

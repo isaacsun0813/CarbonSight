@@ -19,7 +19,8 @@ from carbonsight_core.cloud.aws.gpu_catalog import (
 )
 from carbonsight_core.cloud.aws.prices import PriceTable, packaged_prices
 from carbonsight_core.cloud.aws.quota import QuotaChecker
-from carbonsight_core.data_transfer import DataMove, TransferEstimator
+from carbonsight_core.cloud.aws.transfer_prices import packaged_transfer_prices
+from carbonsight_core.data_transfer import DataMove, JobTransfer
 from carbonsight_core.estimator.carbon_model import JobCarbonEstimator
 from carbonsight_core.heuristics.base import RankingRequest, RegionPolicy
 from carbonsight_core.heuristics.missing_data import MissingDataPolicy
@@ -91,7 +92,6 @@ class AwsRegionRankingService:
         "_policies",
         "_prices",
         "_forecast_hours",
-        "_transfers",
     )
 
     def __init__(
@@ -116,7 +116,6 @@ class AwsRegionRankingService:
         self._estimator = JobCarbonEstimator(
             watt_time, prices=self._prices, forecast_hours=forecast_hours,
         )
-        self._transfers = TransferEstimator(registry, self._estimator)
 
     def rank(
         self, job: JobSpec, request: RankingRequest, *, use_spot: bool = False,
@@ -178,7 +177,7 @@ class AwsRegionRankingService:
         estimates: list[EstimateResult] = []
         energy_samples_mwh: list[float] | None = None
         start = start or datetime.now(UTC)
-        transfer = self._transfers.for_job(job, start)
+        transfer = JobTransfer(self._registry, self._estimator, job, start)
         for entry in self._candidates(
             job, use_spot, region_pin, on_region_skip, require_mapping=True, regions=regions,
         ):
@@ -248,14 +247,14 @@ class AwsRegionRankingService:
         hourly_usd = self._prices.hourly_usd(job, region, use_spot=False)
         if hourly_usd is None or not self._move_is_priced(job, region):
             return None
-        move = self._transfers.for_job(job, start).to(region)
+        move = JobTransfer(self._registry, self._estimator, job, start).to(region)
         return hourly_usd * job.duration_hours + (move.cost_usd if move else 0.0)
 
     def _move_is_priced(self, job: JobSpec, region: str) -> bool:
         """Whether every source elsewhere has a known size and price; true with no data."""
         return all(
             source.region == region
-            or (source.size_gb is not None and self._transfers.prices.usd(source.region, region) is not None)
+            or (source.size_gb is not None and packaged_transfer_prices().usd(source.region, region) is not None)
             for source in job.data
         )
 

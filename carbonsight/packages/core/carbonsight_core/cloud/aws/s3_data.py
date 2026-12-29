@@ -2,7 +2,6 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
 
 import httpx
 
@@ -18,12 +17,6 @@ class FolderSize:
     gb: float
     partial: bool
     """True when listing stopped at ``MAX_OBJECTS``, so ``gb`` is a lower bound."""
-
-
-@dataclass(frozen=True, slots=True)
-class LastSave:
-    time_utc: datetime | None
-    """When the newest file landed, by S3's clock; None when the folder has no files."""
 
 
 class S3DataReader(BaseAWSProvider):
@@ -72,19 +65,3 @@ class S3DataReader(BaseAWSProvider):
             return None
         # No files usually means a wrong path or an output folder, not data of size zero.
         return FolderSize(total / BYTES_PER_GB, partial) if count else None
-
-    def last_save(self, bucket: str, prefix: str) -> LastSave | None:
-        """The newest write under the folder ``prefix``; None when it cannot be told."""
-        region = self.bucket_region(bucket)
-        if region is None:
-            return None
-        written: list[datetime] = []
-        more = False
-        try:
-            for contents, more in self._pages(bucket, prefix, region):
-                # A key ending in "/" marks a directory, which is made before anything is saved.
-                written += [item["LastModified"] for item in contents if not item["Key"].endswith("/")]
-        except Exception:
-            return None
-        # Cut short, the newest file may be among those not listed.
-        return None if more else LastSave(max(written, default=None))

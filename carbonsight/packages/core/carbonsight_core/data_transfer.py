@@ -21,38 +21,29 @@ class DataMove:
     """None when there is no forecast for a grid the data starts on."""
 
 
-class TransferEstimator:
-    def __init__(
-        self, registry: Registry, estimator: JobCarbonEstimator, *,
-        network: AssumedNetwork = AssumedNetwork(), prices: TransferPrices | None = None,
-    ) -> None:
-        self.registry = registry
-        self.estimator = estimator
-        self.network = network
-        self.prices = prices or packaged_transfer_prices()
-
-    def for_job(self, job: JobSpec, start: datetime) -> "JobTransfer":
-        return JobTransfer(self, job, start)
-
-
 class JobTransfer:
     """One job's moves; each source grid's forecast is averaged once."""
 
-    def __init__(self, transfers: TransferEstimator, job: JobSpec, start: datetime) -> None:
-        self._transfers = transfers
+    def __init__(
+        self, registry: Registry, estimator: JobCarbonEstimator, job: JobSpec, start: datetime,
+        *, prices: TransferPrices | None = None,
+    ) -> None:
+        self._registry = registry
+        self._estimator = estimator
         self._job = job
         self._start = start
+        self._prices = prices or packaged_transfer_prices()
         self._moer_by_region: dict[str, float | None] = {}
 
     def to(self, region: str) -> DataMove | None:
         """The move to ``region``, or None if no source has a known size and price."""
-        network = self._transfers.network
+        network = AssumedNetwork()
         cost = hours = 0.0
         co2: float | None = 0.0
         counted = False
         for source, gb in self._job.known_data_gb.items():
             if source != region:
-                usd_per_gb = self._transfers.prices.usd(source, region)
+                usd_per_gb = self._prices.usd(source, region)
                 if usd_per_gb is None:
                     continue
                 cost += usd_per_gb * gb
@@ -72,11 +63,11 @@ class JobTransfer:
         return self._moer_by_region[region]
 
     def _forecast_moer(self, region: str) -> float | None:
-        entry = self._transfers.registry.get_entry("aws", region)
+        entry = self._registry.get_entry("aws", region)
         if entry is None or not entry.wt_regions:
             return None
         try:
-            return self._transfers.estimator.weighted_forecast_moer_lb_per_mwh(
+            return self._estimator.weighted_forecast_moer_lb_per_mwh(
                 entry.wt_regions, self._start, self._job.duration_hours,
             )
         except WattTimeAuthError:

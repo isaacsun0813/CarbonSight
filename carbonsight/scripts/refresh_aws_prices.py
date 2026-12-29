@@ -125,6 +125,14 @@ def build_transfer_file(lines: Iterable[str], destinations: Iterable[str]) -> di
     }
 
 
+def transfer_json(document: dict) -> str:
+    """One line per source region, so that a price change is easy to read in a diff."""
+    prices = document["usd_per_gb"]
+    rows = ",\n".join(f"  {json.dumps(source)}: {json.dumps(prices[source])}" for source in prices)
+    head = json.dumps({**document, "usd_per_gb": {}}, indent=1)
+    return head.replace('"usd_per_gb": {}', f'"usd_per_gb": {{\n{rows}\n }}') + "\n"
+
+
 def seed_regions() -> list[str]:
     payload = json.loads((PACKAGE / "mapping" / "seed_registry.json").read_text())
     return [entry["region_code"] for entry in payload["regions"] if entry["provider"] == "aws"]
@@ -147,11 +155,7 @@ def main(argv: list[str] | None = None) -> None:
         "--source-dir", type=Path,
         help="read <region>.csv and dt.csv (data transfer) files already downloaded",
     )
-    parser.add_argument("--only", choices=["gpu", "transfer"], help="rebuild one file")
     parser.add_argument("--output", type=Path, default=PACKAGE / "cloud" / "aws" / "gpu_prices.json")
-    parser.add_argument(
-        "--transfer-output", type=Path, default=PACKAGE / "cloud" / "aws" / "transfer_prices.json",
-    )
     args = parser.parse_args(argv)
 
     def regions() -> Iterator[tuple[str, Iterable[str]]]:
@@ -161,14 +165,12 @@ def main(argv: list[str] | None = None) -> None:
             with price_list(url, f"{region}.csv", args.source_dir) as lines:
                 yield region, lines
 
-    if args.only != "transfer":
-        document = build_price_file(regions())
-        args.output.write_text(json.dumps(document, indent=1) + "\n")
-    if args.only != "gpu":
-        print("reading data transfer prices", file=sys.stderr)
-        with price_list(TRANSFER_URL, "dt.csv", args.source_dir) as lines:
-            document = build_transfer_file(lines, seed_regions())
-        args.transfer_output.write_text(json.dumps(document, indent=1) + "\n")
+    document = build_price_file(regions())
+    args.output.write_text(json.dumps(document, indent=1) + "\n")
+    print("reading data transfer prices", file=sys.stderr)
+    with price_list(TRANSFER_URL, "dt.csv", args.source_dir) as lines:
+        document = build_transfer_file(lines, seed_regions())
+    args.output.with_name("transfer_prices.json").write_text(transfer_json(document))
 
 
 if __name__ == "__main__":
