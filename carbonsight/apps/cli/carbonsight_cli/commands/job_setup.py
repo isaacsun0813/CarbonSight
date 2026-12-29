@@ -464,6 +464,7 @@ def _echo_skipped(excluded: list[ExcludedRegion]) -> None:
 
 def rank_or_exit(
     service: AwsRegionRankingService, job: JobSpec, request: RankingRequest, *, use_spot: bool,
+    suggest_no_spot: bool = True,
 ) -> RegionRanking:
     """Rank regions, printing skips to stderr; exit 1 on a rejected login, no carbon data or a service error."""
     try:
@@ -481,7 +482,7 @@ def rank_or_exit(
             err=True,
         )
     _echo_skipped(ranking.excluded)
-    if not ranking.regions:
+    if not ranking.regions and suggest_no_spot:
         for skipped in ranking.excluded:
             if skipped.rule == "cost_ceiling":
                 typer.echo(f"  Skipping {skipped.region}: {skipped.reason}. --no-spot runs on-demand.", err=True)

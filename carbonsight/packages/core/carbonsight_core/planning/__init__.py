@@ -10,7 +10,6 @@ from carbonsight_core.planning.constraints import (
 from carbonsight_core.planning.dynamic import (
     DynamicJob,
     make_runtime_state,
-    pick_next_state,
     plan_dynamic_job,
     safety_net_triggered,
 )
@@ -85,7 +84,6 @@ __all__ = [
     "latest_feasible_start",
     "make_runtime_state",
     "pick_best_candidate",
-    "pick_next_state",
     "plan_dynamic_job",
     "plan_static_job",
     "progress_value",

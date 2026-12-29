@@ -166,11 +166,6 @@ def train_cmd(
         "--carbon-budget",
         help="Hard carbon budget in kg CO2 for dynamic planning.",
     ),
-    carbon_price: float | None = typer.Option(
-        None,
-        "--carbon-price",
-        help="Shadow price in USD per kg CO2 for dynamic utility scoring.",
-    ),
 ) -> None:
     """Estimate carbon/cost for training ``script`` without writing a YAML by hand.
 
@@ -219,7 +214,6 @@ def train_cmd(
                     static_pricing=static_pricing,
                     finish_by=parse_finish_by(finish_by) if finish_by else None,
                     carbon_budget_kg=carbon_budget,
-                    carbon_price=carbon_price,
                     probe_before_plan=probe_before_plan,
                 ),
             )

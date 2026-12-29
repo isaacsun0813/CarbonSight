@@ -118,7 +118,7 @@ Catalog sources are reviewed manually; see the [methodology](https://github.com/
    carbonsight run path/to/train.yaml --yes            # needs `sky` CLI + cloud creds
    ```
 
-   With `finish_by` in YAML (or `--finish-by`), `run` uses the **dynamic planner** for deadline-aware region/mode choice.
+   With `finish_by` in YAML (or `--finish-by`), `run` uses the **dynamic planner** for deadline-aware region/mode choice. It takes a clean Spot region at once and goes on-demand only when waiting longer would risk the deadline ([rules](https://github.com/isaacsun0813/CarbonSight/blob/main/docs/METHODOLOGY.md#deadlines)).
 
 3. **Experimental static plan** — print one-shot region/start/mode advice without launching:
 
@@ -170,7 +170,7 @@ The speed and network energy are assumptions; see [moving the data](https://gith
 | `carbonsight train SCRIPT.py [--json] [--launch ...]` | Build a SkyPilot task from `python SCRIPT.py`, then same as advise or run |
 | `carbonsight advise --yaml FILE [--json] [--max-cost-premium P]` | Rank regions by CO₂ (and cost), filter expensive outliers |
 | `carbonsight run FILE [--dry-run] [--no-exec] [--skip-preflight]` | Advise + optional AWS preflight + patch YAML + `sky launch` / `sky jobs launch` |
-| | `--finish-by`, `--carbon-budget`, `--carbon-price` override YAML only when set; else use `carbonsight.*` in the file |
+| | `--finish-by`, `--carbon-budget` override YAML only when set; else use `carbonsight.*` in the file. `--carbon-price` is for `plan-static` only |
 | | `--probe` opts in to billable Spot capacity probes before a Spot-enabled deadline launch with `run` or `train --launch` |
 | | `--validate-sky` (`sky launch --dryrun`), `--sky-smoke` (minimal job + `--down`) |
 | | `--checkpoint` mounts your S3 bucket and passes stop signals to your script (off by default); `--checkpoint-bucket`, `--resume RUN_ID` |

@@ -54,10 +54,23 @@ The estimate counts one copy, one way. It leaves out copying results back, stora
 ## Cost limits
 
 - **Spot** must cost less, data move included, than running on-demand in the normal region. There is no percentage premium on top, unless you set `--max-cost-premium` or a saved preference, which then applies as well. If the normal region has no on-demand price, the on-demand rule below is used instead, with a warning.
-- **On-demand** regions may cost up to 20% above the cheapest (`--max-cost-premium`).
+- **On-demand** regions may cost up to 20% above the cheapest (`--max-cost-premium`). With `finish_by` this is checked once: on the ranking when on-demand was ranked, and by the deadline planner when Spot was ranked and the job falls back to on-demand.
 - **Data that cannot be priced.** If the size of data in another region is unknown, or AWS publishes no price for the move, a Spot region is not counted as cheaper than on-demand. If that applies to the normal region, the percentage rule is used instead, with a warning.
 
-The normal region is the one you pinned, else the one holding your data, else the cheapest on-demand region. It is where the job would run without CarbonSight. `plan-static` still applies only the percentage rule. If no Spot region is within the Spot limit, `run` stops and suggests `--no-spot`.
+The normal region is the one you pinned, else the one holding your data, else the cheapest on-demand region. It is where the job would run without CarbonSight. `plan-static` still applies only the percentage rule. If no Spot region is within the Spot limit, a run with `finish_by` goes on-demand at once under the on-demand rules; without one it stops and suggests `--no-spot`.
+
+## Deadlines
+
+With `finish_by`, `run` follows these rules. Handling of Spot and the deadline draws on "Can't Be Late" (Wu et al., NSDI 2024, [paper](https://www.usenix.org/system/files/nsdi24-wu-zhanghao.pdf), section 3.3), whose guarantees assume checkpoints and its own cost model; they have not been shown to hold here.
+
+1. **Safety net.** When the spare time is less than two start-ups (cold start and data move), the job goes on-demand.
+2. **On-demand only** (`--no-spot`). The greenest region and start hour that meet the deadline and the cost limit are chosen once. A later start counts only if the forecast covers the whole job.
+3. **Spot.** Of the Spot regions within the cost limit whose forecast CO2 is no higher than the normal region's, the greenest is taken at once. A running Spot job is not moved.
+4. **No Spot to take.** `run` asks again, refused regions included, for as long as a Spot launch would still leave time to recover from a reclaim. After that it goes on-demand.
+
+Once on on-demand, the job stays there until it is done.
+
+A Spot launch leaves time to recover if a reclaim just before the end can still be noticed (5 minutes), the job started and its data copied again, and the lost work redone: all of it without `--checkpoint`, otherwise an assumed 15 minutes since the last save. The 5 and 15 minutes are assumptions, not measurements. With a deadline, have your script save at least every 15 minutes: the plan does not allow for losing more.
 
 ## What is excluded
 

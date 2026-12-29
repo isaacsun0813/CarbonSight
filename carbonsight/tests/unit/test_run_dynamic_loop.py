@@ -103,7 +103,7 @@ def _spot_decision() -> SchedulerDecision:
         carbon_rate_kg_per_hr=0.1,
         expected_lifetime_hours=4.0,
     )
-    return SchedulerDecision(chosen=chosen, safety_net=False, utility=1.0, reason="test")
+    return SchedulerDecision(chosen=chosen, safety_net=False, reason="test")
 
 
 def _regions() -> list[RegionPlanInput]:
@@ -213,18 +213,8 @@ class TestDynamicLoop:
         sources = [(obs.source, obs.available) for obs in dyn.trackers[REGION].observations]
         assert sources == [("launch", False), ("launch", True)]
 
-    def test_repeated_launch_failures_give_up(self) -> None:
-        job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
-        dyn = ScriptedJob(job, _constraints(10.0), _regions(), [], simulate_preemption=False)
-        runner = FakeRunner([False] * 5, [[SkyStatus.RUNNING]])
-        out = _loop(dyn, runner, FakeClock(T0), max_launch_failures=3)
-
-        assert out.failed is not None and "launch failed" in out.failed
-        assert runner.launched == []
-
-    @pytest.mark.parametrize("failure_limit", [1, 5])
     def test_spot_failover_uses_ranked_eligible_regions_and_tracks_actual_region(
-        self, failure_limit,
+        self,
     ) -> None:
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         region = _regions()[0]
@@ -236,19 +226,51 @@ class TestDynamicLoop:
         runner = FakeRunner([False, True], [[SkyStatus.SUCCEEDED]])
         out = _loop(
             dyn, runner, FakeClock(T0),
-            spot_regions=[alternate, REGION], max_launch_failures=failure_limit,
+            spot_regions=[alternate, REGION],
             poll_seconds=1,
         )
 
         assert runner.launch_requests[0] == (alternate, JobMode.SPOT)
-        if failure_limit == 1:
-            assert len(runner.launch_requests) == 1
-            assert out.failed
-        else:
-            assert runner.launch_requests == [(alternate, JobMode.SPOT), (REGION, JobMode.SPOT)]
-            assert out.failed is None
-            assert [segment[0] for segment in out.segments] == [REGION]
-            assert dyn.initial_launch is not None and dyn.initial_launch.region == REGION
+        assert runner.launch_requests == [(alternate, JobMode.SPOT), (REGION, JobMode.SPOT)]
+        assert out.failed is None
+        assert [segment[0] for segment in out.segments] == [REGION]
+        assert dyn.initial_launch is not None and dyn.initial_launch.region == REGION
+
+    @pytest.mark.parametrize("refusals", [3, 10_000])
+    def test_spot_is_retried_until_it_appears_or_time_runs_short(self, refusals) -> None:
+        class Runner(FakeRunner):
+            def launch(self, region, mode):
+                if mode is JobMode.SPOT and len(self.launch_requests) < refusals:
+                    self.launch_requests.append((region, mode))
+                    return None
+                return super().launch(region, mode)
+
+        dyn = DynamicJob(
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=4.0), _constraints(12.0), _regions(), [],
+            simulate_preemption=False, checkpointed=True,
+        )
+        clock = FakeClock(T0)
+        runner = Runner([], [[SkyStatus.SUCCEEDED]])
+        runner.clock = clock
+        out = _loop(dyn, runner, clock, spot_regions=[REGION])
+
+        assert out.status == "completed" and len(out.segments) == 1
+        appeared = refusals == 3
+        assert runner.launched[0].mode is (JobMode.SPOT if appeared else JobMode.ON_DEMAND)
+        assert [h.mode for h in runner.launched] == [runner.launched[0].mode]
+        # Spot never appearing still leaves the whole job time to run.
+        assert runner.launch_times[runner.launched[0].cluster_name] + timedelta(hours=4) <= T0 + timedelta(hours=12)
+
+    def test_many_refusals_do_not_end_the_run(self) -> None:
+        dyn = DynamicJob(
+            JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0), _constraints(10.0), _regions(), [],
+            simulate_preemption=False,
+        )
+        runner = FakeRunner([False] * 8 + [True], [[SkyStatus.SUCCEEDED]])
+        out = _loop(dyn, runner, FakeClock(T0), spot_regions=[REGION])
+
+        assert len(runner.launch_requests) == 9
+        assert out.failed is None and out.status == "completed"
 
     def test_ambiguous_launch_stops_without_marking_capacity_failure(self) -> None:
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
@@ -301,7 +323,7 @@ class TestDynamicLoop:
     def test_wait_when_nothing_to_launch(self) -> None:
         class WaitingJob(DynamicJob):
             def decide(self, state):  # type: ignore[override]
-                return SchedulerDecision(chosen=None, safety_net=False, utility=0.0, reason="wait")
+                return SchedulerDecision(chosen=None, safety_net=False, reason="wait")
 
         job = JobSpec(gpu_type="H100", gpu_count=1, duration_hours=1.0)
         dyn = WaitingJob(job, _constraints(3.0), _regions(), [], simulate_preemption=False)
